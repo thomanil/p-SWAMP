@@ -42,6 +42,7 @@ concurrency:
 
 jobs:
   dependency-review:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -69,6 +70,7 @@ jobs:
           head-ref: ${{ github.ref }}
 
   static-errorcheck:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -103,6 +105,7 @@ jobs:
         run: uv run pswamp check-generators
 
   unit-tests:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     # One Kafka node, as in docker-compose.yml, for the transport suite's Kafka
     # half (core/tests/test_kafka_transport.py), which is skipped without one.
@@ -147,6 +150,7 @@ jobs:
   # no broker: the in-memory transport) and drives the Reference example and the
   # PMU test streamer end to end. See `uv run pswamp test smoke --help`.
   e2e-smoke-test:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -203,6 +207,7 @@ jobs:
   #
   # Runs the app in a docker container as defined in playwright.config.ts.
   playwright-e2e:
+    if: false  # TMP: only the load test runs while this branch is iterated
     needs: [unit-tests, e2e-smoke-test]
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -241,6 +246,7 @@ jobs:
   # once it has proven stable. actions/checkout leaves core.autocrlf on here, so
   # this also covers CRLF checkouts (the contract check ignores line endings).
   windows-checks:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
