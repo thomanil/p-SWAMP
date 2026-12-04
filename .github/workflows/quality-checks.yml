@@ -314,8 +314,8 @@ jobs:
         run: docker compose up -d --no-build --wait
 
       # --url: test this stack, don't manage its lifecycle.
-      - name: Load test, 2 to 256 clients  # TMP
-        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 2,4,8,16,32,64,128,256 --steady 30 --json load-test.json
+      - name: Load test, 2 to 256 clients, remote history  # TMP
+        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 2,4,8,16,32,64,128,256 --steady 30 --source remote --json load-test.json
 
       - name: Logs
         if: always()
