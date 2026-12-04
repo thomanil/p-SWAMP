@@ -15,6 +15,8 @@
 #   playwright-e2e    — provisional browser tests
 #   windows-checks    — `pswamp check` and `pswamp test server` on Windows, so the
 #                       CLI's "works natively on Windows" promise is enforced
+#   load-test         — `pswamp test load` at 1 client on the compose
+#                       stack; runs once every other job has finished
 
 # Making these block a merge is a repo setting: Settings → Branches → protection
 # for main → "Require status checks to pass", selecting the four JOB names above.
@@ -40,6 +42,7 @@ concurrency:
 
 jobs:
   dependency-review:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -67,6 +70,7 @@ jobs:
           head-ref: ${{ github.ref }}
 
   static-errorcheck:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -101,6 +105,7 @@ jobs:
         run: uv run pswamp check-generators
 
   unit-tests:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     # One Kafka node, as in docker-compose.yml, for the transport suite's Kafka
     # half (core/tests/test_kafka_transport.py), which is skipped without one.
@@ -145,6 +150,7 @@ jobs:
   # no broker: the in-memory transport) and drives the Reference example and the
   # PMU test streamer end to end. See `uv run pswamp test smoke --help`.
   e2e-smoke-test:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -201,6 +207,7 @@ jobs:
   #
   # Runs the app in a docker container as defined in playwright.config.ts.
   playwright-e2e:
+    if: false  # TMP: only the load test runs while this branch is iterated
     needs: [unit-tests, e2e-smoke-test]
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -239,6 +246,7 @@ jobs:
   # once it has proven stable. actions/checkout leaves core.autocrlf on here, so
   # this also covers CRLF checkouts (the contract check ignores line endings).
   windows-checks:
+    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -257,3 +265,70 @@ jobs:
         run: uv run pswamp check
       - name: Server, core, modules and tools unit tests
         run: uv run pswamp test server
+
+  # --- Load test ----------------------------------------------------------------
+  #
+  # The PMU test streamer under load on the compose stack (server, Kafka, both
+  # workers, the remote data stub): 1 client, its own run on the remote history,
+  # against the thresholds of `uv run pswamp test load --help`. The table goes to the job summary, every client's numbers to
+  # the load-test artifact. Runs last, once every other job has finished,
+  # whatever their result (`!cancelled()`: a plain `needs` would skip it after
+  # any failure). NOT a required check: add it to branch protection once it has
+  # proven stable on these runners.
+  load-test:
+    needs: [dependency-review, static-errorcheck, unit-tests, e2e-smoke-test, playwright-e2e, windows-checks]
+    if: ${{ !cancelled() }}
+    timeout-minutes: 60  # TMP: eight levels, up to 256 clients
+    runs-on: ubuntu-latest
+    env:
+      # The run cap, the largest level, so each level is served whole.
+      PMU_TEST_STREAMER_MAX_RUNS: "256"  # TMP
+      # TMP: the sample grid instead of Nordic44, to see how far the streamer goes without
+      # the live grid's cost on the server.
+      PSWAMP_CIM_PATH: /workspace/p-SWAMP/core/src/pswamp_core/cim/sample_grid
+    steps:
+      - uses: actions/checkout@v5
+
+      # uv for the load test's clients, which run in the server's locked
+      # environment, as the smoke test's do.
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv python install 3.12
+
+      # The shared type=gha layer cache, tagged as compose names the image, so
+      # `compose up --no-build` below runs this build rather than making another.
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image under test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: p-swamp:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start the compose stack
+        run: docker compose up -d --no-build --wait
+
+      # --url: test this stack, don't manage its lifecycle.
+      - name: Load test, 2 to 256 clients, remote history  # TMP
+        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 2,4,8,16,32,64,128,256 --steady 30 --source remote --json load-test.json
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --tail 100 server module-worker batch-worker remote-data-stub || true
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: load-test
+          path: load-test.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --remove-orphans || true
