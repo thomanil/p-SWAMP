@@ -30,7 +30,6 @@ permissions: {}
 
 jobs:
   build-docs:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:

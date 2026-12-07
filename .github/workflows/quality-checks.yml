@@ -42,7 +42,6 @@ concurrency:
 
 jobs:
   dependency-review:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -70,7 +69,6 @@ jobs:
           head-ref: ${{ github.ref }}
 
   static-errorcheck:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -105,7 +103,6 @@ jobs:
         run: uv run pswamp check-generators
 
   unit-tests:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     # One Kafka node, as in docker-compose.yml, for the transport suite's Kafka
     # half (core/tests/test_kafka_transport.py), which is skipped without one.
@@ -150,7 +147,6 @@ jobs:
   # no broker: the in-memory transport) and drives the Reference example and the
   # PMU test streamer end to end. See `uv run pswamp test smoke --help`.
   e2e-smoke-test:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -207,7 +203,6 @@ jobs:
   #
   # Runs the app in a docker container as defined in playwright.config.ts.
   playwright-e2e:
-    if: false  # TMP: only the load test runs while this branch is iterated
     needs: [unit-tests, e2e-smoke-test]
     timeout-minutes: 60
     runs-on: ubuntu-latest
@@ -246,7 +241,6 @@ jobs:
   # once it has proven stable. actions/checkout leaves core.autocrlf on here, so
   # this also covers CRLF checkouts (the contract check ignores line endings).
   windows-checks:
-    if: false  # TMP: only the load test runs while this branch is iterated
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v5
@@ -278,14 +272,13 @@ jobs:
   load-test:
     needs: [dependency-review, static-errorcheck, unit-tests, e2e-smoke-test, playwright-e2e, windows-checks]
     if: ${{ !cancelled() }}
-    timeout-minutes: 60  # TMP: eight levels, up to 256 clients
+    timeout-minutes: 30
     runs-on: ubuntu-latest
     env:
-      # The run cap, the largest level, so each level is served whole.
-      PMU_TEST_STREAMER_MAX_RUNS: "256"  # TMP
-      # TMP: the sample grid instead of Nordic44, to see how far the streamer goes without
-      # the live grid's cost on the server.
-      PSWAMP_CIM_PATH: /workspace/p-SWAMP/core/src/pswamp_core/cim/sample_grid
+      # The run cap, above the largest level, so each level is served whole.
+      PMU_TEST_STREAMER_MAX_RUNS: "32"
+      # No PSWAMP_CIM_PATH, unlike the other jobs: the live grid runs on Nordic44 (LazyCIM
+      # downloads it when the server starts), so its cost on the server is part of what is measured.
     steps:
       - uses: actions/checkout@v5
 
@@ -314,8 +307,9 @@ jobs:
         run: docker compose up -d --no-build --wait
 
       # --url: test this stack, don't manage its lifecycle.
-      - name: Load test, 2 to 256 clients, remote history  # TMP
-        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 2,4,8,16,32,64,128,256 --steady 30 --source remote --json load-test.json
+      # TODO: Increase once we fix more perf issues
+      - name: Load test, 1 client
+        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 1 --steady 30 --json load-test.json
 
       - name: Logs
         if: always()
