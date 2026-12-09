@@ -910,8 +910,9 @@ the N4SID estimates of its horizon (electromechanical, positive frequency) into 
   name with whitespace as `_`; a current's Analog maps to its branch
   (`branch_of_analog`), which is how the outage log names what is out. The
   country outlines are a fixture (`data/nordic_outlines.json`, the Nordic
-  coastlines and borders the Qt view draws), drawn when every bus lies inside
-  them (Nordic44, and the sample grid, which is in southern Norway).
+  coastlines and borders the Qt view draws), drawn when most buses lie within
+  them (Nordic44, whose two HVDC buses lie south of them, and the sample grid,
+  which is in southern Norway).
 - Page packages, at the slugs the web client has always used: **`app_status/`**,
   **`grid/`** (HTTP only), **`time_window/`**, **`phasors/`**, **`islanding/`**,
   **`line_outage/`**, **`oscillations/`**.

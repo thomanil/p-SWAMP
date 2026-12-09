@@ -12,7 +12,7 @@ stub). A branch is named by its CIM name, whitespace as ``_``, as the simulation
 its current (``I_<line>``); a second branch of one name gets its mRID added.
 
 The country outlines are a fixture (``data/nordic_outlines.json``, the Nordic coastlines and borders
-the Qt grid view draws), drawn when every bus lies inside them.
+the Qt grid view draws), drawn when most buses lie within them.
 
 Read once, through a reader of the graph's own (``connect_reader``, which waits for the CIM graph app
 to load the grid), on one thread: it is a few dozen queries.
@@ -153,7 +153,7 @@ def read_topology(repo=None) -> Topology:
     ys = [lat for _, lat in position.values()] or [0.0]
     pad_x, pad_y = (max(xs) - min(xs)) * BBOX_MARGIN, (max(ys) - min(ys)) * BBOX_MARGIN
     bbox = (min(xs) - pad_x, min(ys) - pad_y, max(xs) + pad_x, max(ys) + pad_y)
-    countries, outlines = _outlines((min(xs), min(ys), max(xs), max(ys)))
+    countries, outlines = _outlines(list(position.values()))
     diagram = GridDiagram(
         sld="cim",
         countries=countries,
@@ -180,16 +180,17 @@ def _path(start, end, route: list[tuple[float, float]]) -> list[tuple[float, flo
     return [start, *inner, end]
 
 
-def _outlines(extent) -> tuple[list[str], list[list[tuple[float, float]]]]:
-    """The fixture's countries and outlines when every bus (``extent``: lon/lat min, then max) lies inside
-    them; none otherwise. The buses, not the padded bounding box: a grid that fills the Nordic
-    countries, as Nordic44 does, reaches their edges."""
+def _outlines(positions: list[tuple[float, float]]) -> tuple[list[str], list[list[tuple[float, float]]]]:
+    """The fixture's countries and outlines when most buses (``positions``, lon/lat) lie within their
+    extent; none otherwise, so a grid elsewhere is not drawn over the Nordic countries. Most, not
+    every: a Nordic grid can have a bus abroad (Nordic44's HVDC links end in Germany and Poland,
+    south of the outlines)."""
     fixture = json.loads(OUTLINES_PATH.read_text())
     points = [point for ring in fixture["outlines"] for point in ring]
     lon_min, lat_min = min(p[0] for p in points), min(p[1] for p in points)
     lon_max, lat_max = max(p[0] for p in points), max(p[1] for p in points)
-    inside = lon_min <= extent[0] and lat_min <= extent[1] and extent[2] <= lon_max and extent[3] <= lat_max
-    if not inside:
+    inside = sum(lon_min <= lon <= lon_max and lat_min <= lat <= lat_max for lon, lat in positions)
+    if 2 * inside <= len(positions):
         return [], []
     return fixture["countries"], [[tuple(point) for point in ring] for ring in fixture["outlines"]]
 
