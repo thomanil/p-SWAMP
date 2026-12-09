@@ -119,6 +119,22 @@ class LiveGrid:
         self._dashboards: dict[str, str] = {}
         self._header = asyncio.Event()
 
+    def clear_history(self) -> None:
+        """Forget what happened, for everyone: the alarms, the outage log, the modes found, and the
+        measurement window's samples (a reset's transient among them). What is so now (the layout,
+        the assessment, the statuses) stays. The demo starts each round from this."""
+        self.window.restart()
+        self.alarms.clear()
+        self.outages = LineOutageLog(events=[])
+        self._oscillations = Oscillations()
+        self.nudge()
+
+    def settled(self) -> bool:
+        """Whether the grid is quiet: frames streaming and no alarm open. Not every module's status:
+        N4SID's flickers between OK, Alert and Emergency on a grid at rest (Nordic44), and raises no
+        alarm; a module that does raise them holds its alarm open until it is quiet again."""
+        return self.feed_status().streaming and not self.alarms.has_open()
+
     # --- following the run --------------------------------------------------
 
     async def follow(self) -> None:

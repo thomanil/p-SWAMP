@@ -464,6 +464,95 @@
         "title": "CommandAck",
         "type": "object"
       },
+      "DemoStartBody": {
+        "properties": {
+          "driver": {
+            "description": "The page load that starts the round: an id it made up. The latest to start drives the demo.",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Driver",
+            "type": "string"
+          },
+          "round": {
+            "description": "This round: an id the page made up, which the state names until the next start.",
+            "maxLength": 64,
+            "minLength": 1,
+            "title": "Round",
+            "type": "string"
+          }
+        },
+        "required": [
+          "driver",
+          "round"
+        ],
+        "title": "DemoStartBody",
+        "type": "object"
+      },
+      "DemoState": {
+        "description": "Which page drives the demo, and whether its round may begin.",
+        "properties": {
+          "driver": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The page load driving the demo; none before the first start.",
+            "title": "Driver"
+          },
+          "phase": {
+            "description": "idle: nothing started yet. preparing: the grid was reset and is settling. ready: the history is cleared, and the driver's round may begin.",
+            "enum": [
+              "idle",
+              "preparing",
+              "ready"
+            ],
+            "title": "Phase",
+            "type": "string"
+          },
+          "round": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The round being prepared or played; none before the first start.",
+            "title": "Round"
+          },
+          "since": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When this phase began, in seconds since the epoch.",
+            "title": "Since"
+          },
+          "type": {
+            "const": "state",
+            "default": "state",
+            "title": "Type",
+            "type": "string"
+          }
+        },
+        "required": [
+          "driver",
+          "round",
+          "phase",
+          "since"
+        ],
+        "title": "DemoState",
+        "type": "object"
+      },
       "ErrorNotice": {
         "description": "An ``ErrorEvent`` from one of the client's runs, with the app it came from.",
         "properties": {
@@ -4376,6 +4465,62 @@
         ]
       }
     },
+    "/api/demo/start": {
+      "post": {
+        "description": "Start a round of the demo, driven by ``driver``: reset the grid, and once it has settled, clear\nthe alarms, the outage log, the modes and the simulation's announcements, for every viewer. The\nsocket says when the round may begin (``ready``), and tells the previous driver it no longer\ndrives. 503 while the grid loads.",
+        "operationId": "demo_start",
+        "parameters": [
+          {
+            "description": "The browser's client id -- the same value its WebSockets send, which is what makes a command apply to the pipeline the page is watching.",
+            "in": "query",
+            "name": "client_id",
+            "required": true,
+            "schema": {
+              "description": "The browser's client id -- the same value its WebSockets send, which is what makes a command apply to the pipeline the page is watching.",
+              "pattern": "^\\d{1,20}$",
+              "title": "Client Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/DemoStartBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CommandAck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Start",
+        "tags": [
+          "demo"
+        ]
+      }
+    },
     "/api/grid/model": {
       "get": {
         "description": "The grid in the CIM graph: a bus per voltage level of each substation (the live stream's\nstations), the lines and transformers between them, and where to draw them. 503 when the grid\ncannot be read.",
@@ -5361,6 +5506,10 @@
     {
       "description": "Islanding detection over a time window of the stations' frequencies.",
       "name": "islanding-detection"
+    },
+    {
+      "description": "The self-running demo (/?demo=1): which page drives it, and the reset of the grid and of the history every viewer sees that each round starts from.",
+      "name": "demo"
     }
   ],
   "x-websocket-channels": [
@@ -5459,6 +5608,14 @@
         "$ref": "#/components/schemas/IslandingDetectionState"
       },
       "path": "/api/islanding-detection/ws"
+    },
+    {
+      "app": "demo",
+      "direction": "server-to-client",
+      "message": {
+        "$ref": "#/components/schemas/DemoState"
+      },
+      "path": "/api/demo/ws"
     }
   ]
 }
