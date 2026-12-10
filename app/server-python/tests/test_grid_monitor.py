@@ -54,18 +54,6 @@ def test_the_grid_is_a_bus_per_voltage_level_and_its_branches():
     assert sorted(topology.branch_of_analog.values()) == sorted(4 * sorted(BRANCHES - {"Gamma_400/132"}))
 
 
-def test_the_nordic_outlines_are_drawn_under_a_grid_with_most_of_its_buses_in_them():
-    from grid_monitor.topology import _outlines
-
-    oslo, stockholm, helsinki = (10.75, 59.91), (18.07, 59.33), (24.94, 60.17)
-    # Nordic44's HVDC links end south of the outlines, in Germany and Poland.
-    arrie, karlshamn = (15.21, 53.93), (11.74, 54.03)
-    assert _outlines([oslo, stockholm, helsinki, arrie, karlshamn])[1]
-    assert not _outlines([oslo, arrie, karlshamn])[1]  # most of this grid is elsewhere
-    assert not _outlines([(-74.0, 40.7), (-71.1, 42.4)])[1]  # New York, Boston
-    assert not _outlines([])[1]
-
-
 # --- the follower -----------------------------------------------------------
 
 

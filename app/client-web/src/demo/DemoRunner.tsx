@@ -29,7 +29,7 @@ type CimLayout = Wire['CimLayout']
  *    mode) and remounts every route (`epoch`), so it opens as on a first visit.
  * 3. The tour plays (`tour.ts`). Then the next round.
  *
- * A trusted pointer, key, wheel or touch event pauses it, and a minute without
+ * A trusted pointer, key, wheel or touch event pauses it, and 30 seconds without
  * one starts a new round. When another page starts a round, this one hears it
  * on the socket and stops for good: the latest page load drives the demo.
  */
@@ -37,7 +37,7 @@ type CimLayout = Wire['CimLayout']
 type RunnerPhase = 'preparing' | 'touring' | 'paused' | 'displaced' | 'restarting'
 
 /** After this long with no input, a paused demo starts over. */
-const IDLE_RESTART_MS = 60_000
+const IDLE_RESTART_MS = 30_000
 /** How long a round waits for the server to say it may begin. */
 const READY_TIMEOUT_MS = 180_000
 /** How long a page keeps asking to start a round, while the server starts (503, 409). */
@@ -244,7 +244,7 @@ function Notice({ phase }: { phase: RunnerPhase }) {
     )
   }
   const chip = {
-    paused: 'Demo paused. It starts over after a minute without input.',
+    paused: 'Demo paused. It starts over after 30 seconds without input (or reload the page).',
     displaced: 'The demo is now played by another window. Reload this page to take it back.',
     restarting: 'Something did not go as scripted. Starting the demo over…',
     touring: null,

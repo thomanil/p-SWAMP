@@ -730,7 +730,11 @@ The web side is the **CIM graph app** (`app/server-python/src/cim_graph/`, page
   trip and its reconnection, a short circuit at a connectivity node and its clearing, a fault on a
   line cleared by its protection, a load step (`/branches/{mrid}/trip`, `/nodes/{mrid}/short-circuit`,
   `/lines/{mrid}/fault`, `/loads/{mrid}/step`, ...). The graph never hears of one; what protection
-  opens about it, it does. A reset writes the SSH profile back and restarts the simulation.
+  opens about it, it does. A reset writes the SSH profile back, counted in the same update
+  (`Store.resets`), and nothing else: the simulation, seeing the count move (`GraphVersion.was_reset`),
+  builds the model again from the graph. Don't send a `ResetSimulationCommand` with it, nor let the
+  simulation follow a reset as edits: either way it reconnected, live, islands that had drifted
+  apart, and protection tripped the lines that joined them, back into the graph just reset.
 - **It writes what the simulation reports**, and nothing else: it subscribes to `CimEdits` on the
   transport (`live.rtsim`) and applies them through `Writer.apply`, all or nothing, one update,
   for the properties `grid.ALLOWED` that producer (rtsim: `Switch.open`, `ACDCTerminal.connected`).
@@ -911,9 +915,8 @@ the N4SID estimates of its horizon (electromechanical, positive frequency) into 
   name with whitespace as `_`; a current's Analog maps to its branch
   (`branch_of_analog`), which is how the outage log names what is out. The
   country outlines are a fixture (`data/nordic_outlines.json`, the Nordic
-  coastlines and borders the Qt view draws), drawn when most buses lie within
-  them (Nordic44, whose two HVDC buses lie south of them, and the sample grid,
-  which is in southern Norway).
+  coastlines and borders the Qt view draws), drawn when every bus lies inside
+  them (Nordic44, and the sample grid, which is in southern Norway).
 - Page packages, at the slugs the web client has always used: **`app_status/`**,
   **`grid/`** (HTTP only), **`time_window/`**, **`phasors/`**, **`islanding/`**,
   **`line_outage/`**, **`oscillations/`**.
@@ -1012,15 +1015,19 @@ written in (`goto`, `say`, `click`, `waitFor`), `DemoRunner.tsx` the loop.
 - **The latest page load drives it.** The grid is everyone's, so each start names
   its page (`driver`) and its round (`round`). The socket tells every demo page
   who drives; one that no longer does stops, and says so. A trusted pointer, key,
-  wheel or touch event pauses the tour; a minute without one starts a new round.
-- **The known state is the server's to make.** `POST /start` resets the grid
-  (`cim_graph.api.reset_grid`), waits until `LIVE.settled()` (frames streaming, no
-  alarm open, and at least 10 s), then calls `LIVE.clear_history()` (alarms,
-  outage log, modes, the measurement window) and clears the CIM graph app's
-  events. The wait matters: a module that still holds an alarm open raises no new
-  one for the next island. `AlarmStore.clear` drops that alarm's late
-  `not_critical`. The page then forgets its kept view (placement, camera, 2D/3D)
-  and remounts every route.
+  wheel or touch event pauses the tour; 30 seconds without one starts a new round.
+- **The known state is the server's to make, and checked.** `POST /start` refuses
+  until the grid can be reset (503 while it loads, 409 without frames), resets it
+  (`cim_graph.api.reset_grid`), then checks that the reset took: the simulation
+  said it started over, the graph is as the reset left it, an islanding assessment
+  made since finds the grid whole, no alarm is open, and at least 10 s have passed
+  (about 25 s on Nordic44). A reset that has not taken in 45 s is made again, at
+  once if the graph changed, up to three times. Then it calls
+  `LIVE.clear_history()` (alarms, outage log, modes, the measurement window) and
+  clears the CIM graph app's events. The wait for the alarms matters: a module that
+  still holds an alarm open raises no new one for the next island.
+  `AlarmStore.clear` drops that alarm's late `not_critical`. The page then forgets
+  its kept view (placement, camera, 2D/3D) and remounts every route.
 - **`demo/` is the one app package that drives others** (`cim_graph`,
   `grid_monitor.live`). Nothing imports it.
 - A demo page holds one socket more than the counts above (`/api/demo/ws`).

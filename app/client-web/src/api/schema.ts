@@ -185,7 +185,8 @@ export interface paths {
         /**
          * Reset
          * @description Put the grid back as it was loaded: every switch as the model has it, every branch in service;
-         *     and the simulation, when it runs, starts over from it, every disturbance gone.
+         *     and the simulation, when it runs, starts over from it, every disturbance gone, once it sees the
+         *     reset in the graph (within its look at the graph, 0.2 s), and says so (a ``SimEvent`` ``reset``).
          */
         post: operations["cim_graph_reset"];
         delete?: never;
@@ -229,7 +230,8 @@ export interface paths {
          * @description Start a round of the demo, driven by ``driver``: reset the grid, and once it has settled, clear
          *     the alarms, the outage log, the modes and the simulation's announcements, for every viewer. The
          *     socket says when the round may begin (``ready``), and tells the previous driver it no longer
-         *     drives. 503 while the grid loads.
+         *     drives. A reset that did not take (the grid still split, the graph changed since) is made again.
+         *     503 while the grid loads, 409 while the simulation sends no frames.
          */
         post: operations["demo_start"];
         delete?: never;

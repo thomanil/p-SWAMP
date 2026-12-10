@@ -51,7 +51,7 @@ from it say so in their captions.
 
 The monitor draws the grid where the grid model places it (its geographical
 profile), so it shows whatever grid p-SWAMP was started on. Under it, when the
-grid lies mostly inside them, it draws the Nordic coastlines and borders from
+grid lies inside them, it draws the Nordic coastlines and borders from
 `app/server-python/src/grid_monitor/data/nordic_outlines.json`: the outlines the
 former desktop application's grid view drew, taken from the country shapefile it
 shipped with.

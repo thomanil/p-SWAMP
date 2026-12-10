@@ -46,14 +46,8 @@ export async function tour(d: Demo): Promise<void> {
     side: 'left',
   })
   await d.click(find(`${GRID_VIEW} button[aria-pressed]`, /^2d$/i))
-  await d.say(GRID_VIEW, 'The same grid seen from above …', { side: 'right', ms: 3_500 })
+  await d.say(GRID_VIEW, 'The same grid, seen from above.', { side: 'right', ms: 3_500 })
   await d.click(find(`${GRID_VIEW} button[aria-pressed]`, /^3d$/i))
-  await d.click(find(`${GRID_VIEW} button`, 'Layers'))
-  await d.click(find(`${GRID_VIEW} label`, 'Frequency heat map'))
-  await d.say(GRID_VIEW, '… or with every station’s frequency spread over the map as a heat map.', {
-    side: 'right',
-  })
-  await d.click(find(`${GRID_VIEW} button`, 'Layers'))
 
   const targets = d.targets
   if (!targets) {
@@ -96,6 +90,15 @@ export async function tour(d: Demo): Promise<void> {
   await d.waitFor(dock('Alarm details'))
   await d.say(dock('Islands'), 'The islanding dashboard: each island, its stations and its frequency.', { side: 'top' })
   await d.say(GRID_VIEW, 'On the map, each island has its colour.', { side: 'right' })
+  // The heat map shows most once an island's frequency has drifted from the rest.
+  await d.click(find(`${GRID_VIEW} button`, 'Layers'))
+  await d.click(find(`${GRID_VIEW} label`, 'Frequency heat map'))
+  await d.click(find(`${GRID_VIEW} button`, 'Layers'))
+  await d.say(
+    GRID_VIEW,
+    `Every station’s frequency spread over the map as a heat map: ${targets.island} stands out, apart from the rest of the grid.`,
+    { title: 'Heat map', side: 'right' },
+  )
   await d.say(dock('Alarm details'), 'The alarm itself. Acknowledging it does so for everyone watching.', {
     side: 'left',
   })

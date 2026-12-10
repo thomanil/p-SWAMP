@@ -4356,7 +4356,7 @@
     },
     "/api/cim-graph/reset": {
       "post": {
-        "description": "Put the grid back as it was loaded: every switch as the model has it, every branch in service;\nand the simulation, when it runs, starts over from it, every disturbance gone.",
+        "description": "Put the grid back as it was loaded: every switch as the model has it, every branch in service;\nand the simulation, when it runs, starts over from it, every disturbance gone, once it sees the\nreset in the graph (within its look at the graph, 0.2 s), and says so (a ``SimEvent`` ``reset``).",
         "operationId": "cim_graph_reset",
         "parameters": [
           {
@@ -4467,7 +4467,7 @@
     },
     "/api/demo/start": {
       "post": {
-        "description": "Start a round of the demo, driven by ``driver``: reset the grid, and once it has settled, clear\nthe alarms, the outage log, the modes and the simulation's announcements, for every viewer. The\nsocket says when the round may begin (``ready``), and tells the previous driver it no longer\ndrives. 503 while the grid loads.",
+        "description": "Start a round of the demo, driven by ``driver``: reset the grid, and once it has settled, clear\nthe alarms, the outage log, the modes and the simulation's announcements, for every viewer. The\nsocket says when the round may begin (``ready``), and tells the previous driver it no longer\ndrives. A reset that did not take (the grid still split, the graph changed since) is made again.\n503 while the grid loads, 409 while the simulation sends no frames.",
         "operationId": "demo_start",
         "parameters": [
           {

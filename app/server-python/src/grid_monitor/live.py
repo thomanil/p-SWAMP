@@ -104,6 +104,9 @@ class LiveGrid:
         self.islanding: IslandingResult | None = None
         #: Each station's island (0 is the main system), from that assessment.
         self.island_of: dict[str, int] = {}
+        #: The stations that assessment put in no group: no frequency in its window (a part the
+        #: simulation left out, say).
+        self.unassigned: list[str] = []
         self.outages = LineOutageLog(events=[])
         #: The mode bank and the N4SID estimates of its horizon, folded as the oscillations panel draws them.
         self._oscillations = Oscillations()
@@ -129,11 +132,12 @@ class LiveGrid:
         self._oscillations = Oscillations()
         self.nudge()
 
-    def settled(self) -> bool:
-        """Whether the grid is quiet: frames streaming and no alarm open. Not every module's status:
-        N4SID's flickers between OK, Alert and Emergency on a grid at rest (Nordic44), and raises no
-        alarm; a module that does raise them holds its alarm open until it is quiet again."""
-        return self.feed_status().streaming and not self.alarms.has_open()
+    def whole_since(self, t: float) -> bool:
+        """Whether the islanding detector's latest assessment was made at ``t`` (epoch seconds, message
+        time) or later and found every station in one group: the grid is whole again after a reset at
+        ``t``. A station with no frequency is in no group, and no island either."""
+        assessment = self.islanding
+        return assessment is not None and assessment.t >= t and assessment.status == "OK" and not self.unassigned
 
     # --- following the run --------------------------------------------------
 
@@ -190,6 +194,7 @@ class LiveGrid:
             assessment = fold_islanding(self.window.header, message)
             if assessment is not None:  # else it was made on another layout: keep the last one
                 self.islanding, self.island_of = assessment, island_of(assessment)
+                self.unassigned = list(message.result.unassigned)
                 self._wake(ISLANDING)
         elif isinstance(message, AlarmMessage):
             self.alarms.handle(
