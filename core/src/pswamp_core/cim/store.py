@@ -87,6 +87,14 @@ _SCAN_BUMP = (
     f"INSERT {{ GRAPH <{META_GRAPH}> {{ {_SCAN} ?new }} }} "
     f"WHERE {{ OPTIONAL {{ GRAPH <{META_GRAPH}> {{ {_SCAN} ?old }} }} BIND(COALESCE(?old, 0) + 1 AS ?new) }}"
 )
+_RESETS = "<urn:pswamp:cim> <urn:pswamp:resets>"
+#: The update that counts a reset, from nothing to 1: in the same update as the stamp, so a reader that
+#: sees the stamp move can tell a reset from an edit (``GraphVersion.was_reset``).
+_RESET_BUMP = (
+    f"DELETE {{ GRAPH <{META_GRAPH}> {{ {_RESETS} ?old }} }} "
+    f"INSERT {{ GRAPH <{META_GRAPH}> {{ {_RESETS} ?new }} }} "
+    f"WHERE {{ OPTIONAL {{ GRAPH <{META_GRAPH}> {{ {_RESETS} ?old }} }} BIND(COALESCE(?old, 0) + 1 AS ?new) }}"
+)
 #: A query's dataset clause, ``FROM <g>`` or ``FROM NAMED <g>``.
 _DATASET_CLAUSE = re.compile(r"\bFROM\s+(?:NAMED\s+)?<[^>]*>")
 
@@ -208,6 +216,10 @@ class Store:
         """How many times the latest SCADA values were written (``put_measurements``): 0 before the first."""
         return self._count(_SCAN)
 
+    def resets(self) -> int:
+        """How many times the grid was reset (``reset``): 0 before the first."""
+        return self._count(_RESETS)
+
     def _count(self, triple: str) -> int:
         found = self.backend.execute(f"SELECT ?v WHERE {{ GRAPH <{META_GRAPH}> {{ {triple} ?v }} }}")
         bindings = found["results"]["bindings"]
@@ -264,15 +276,20 @@ class Store:
 
     def reset(self) -> None:
         """Put the steady-state hypothesis back as it was loaded (every switch, terminal and set
-        point the grid has been operated through), and forget the latest SCADA values, in one update."""
+        point the grid has been operated through), and forget the latest SCADA values, in one update,
+        which also counts the reset (``resets``)."""
         self._check_owned("reset")
         name = model_graph("SSH")
-        self._put(name, self.grid.graphs.get(name, Graph()), replace=True, emptied=MEASUREMENTS_GRAPH)
+        graph = self.grid.graphs.get(name, Graph())
+        self._put(name, graph, replace=True, emptied=MEASUREMENTS_GRAPH, counted=_RESET_BUMP)
 
-    def _put(self, name: str, graph: Graph, *, replace: bool = False, emptied: str | None = None) -> None:
+    def _put(
+        self, name: str, graph: Graph, *, replace: bool = False, emptied: str | None = None, counted: str | None = None
+    ) -> None:
         """``graph`` into the named graph ``name``: one update per chunk, or, with ``replace``,
         one update that empties the graph first (and the graph ``emptied``, if named) and moves the
-        version stamp, so a reader never sees it empty, nor changed with the old stamp."""
+        version stamp (and the counter ``counted`` moves on, if given), so a reader never sees it
+        empty, nor changed with the old stamp."""
         if isinstance(self.backend, LocalStore):
             with self.backend._lock:
                 self.backend.put(name, graph, replace=replace)
@@ -280,10 +297,13 @@ class Store:
                     self.backend.put(emptied, Graph(), replace=True)
                 if replace:
                     self.backend.update(_BUMP)
+                    if counted is not None:
+                        self.backend.update(counted)
             return
         if replace:
             also = f"CLEAR SILENT GRAPH <{emptied}> ;\n" if emptied is not None else ""
-            self.backend.update(f"CLEAR SILENT GRAPH <{name}> ;\n{also}{_insert(name, list(graph))} ;\n{_BUMP}")
+            count = f" ;\n{counted}" if counted is not None else ""
+            self.backend.update(f"CLEAR SILENT GRAPH <{name}> ;\n{also}{_insert(name, list(graph))} ;\n{_BUMP}{count}")
             return
         # A fill goes through the graph store: a whole graph as N-Triples in one request, which the
         # server takes far faster than as many SPARQL updates.
@@ -410,21 +430,33 @@ class GraphVersion:
     Made before reading what it guards, so a write in between is seen at the next look: the
     first ``changed()`` compares with the stamp as it was when the watch was made.
 
+    ``was_reset`` says whether what ``changed()`` last saw holds a reset of the grid (``Store.reset``),
+    for a reader to whom a reset means more than its edits: the live simulation starts over from it,
+    where following it as edits would reconnect, live, islands that have drifted apart. One more
+    query, only when the stamp moved.
+
     A store whose writer does not stamp (one p-SWAMP did not load, edited by its owner) cannot say
     when it changed, so it is said to have changed every ``unstamped_every`` seconds: the reader
     re-reads what changes (SSH, SV) that often, and an edit is seen within that time. Once a stamp
-    appears, it is followed instead."""
+    appears, it is followed instead. Such a store is never reset."""
 
     def __init__(self, store: Store, *, unstamped_every: float = UNSTAMPED_EVERY) -> None:
         self.store = store
         self.unstamped_every = unstamped_every
         self.seen = store.version()
+        self.resets = store.resets()
+        #: Whether the change the last ``changed()`` saw holds a reset.
+        self.was_reset = False
         self._due = time.monotonic() + unstamped_every
 
     def changed(self) -> bool:
         now = self.store.version()
+        self.was_reset = False
         if now or self.seen:
             moved, self.seen = now != self.seen, now
+            if moved:
+                resets = self.store.resets()
+                self.was_reset, self.resets = resets != self.resets, resets
             return moved
         at = time.monotonic()
         if at < self._due:

@@ -185,7 +185,8 @@ export interface paths {
         /**
          * Reset
          * @description Put the grid back as it was loaded: every switch as the model has it, every branch in service;
-         *     and the simulation, when it runs, starts over from it, every disturbance gone.
+         *     and the simulation, when it runs, starts over from it, every disturbance gone, once it sees the
+         *     reset in the graph (within its look at the graph, 0.2 s), and says so (a ``SimEvent`` ``reset``).
          */
         post: operations["cim_graph_reset"];
         delete?: never;
@@ -209,6 +210,30 @@ export interface paths {
          *     the graph says it is already so, or the simulation refuses; 503 without the simulation.
          */
         post: operations["cim_graph_set_switch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/demo/start": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Start
+         * @description Start a round of the demo, driven by ``driver``: reset the grid, and once it has settled, clear
+         *     the alarms, the outage log, the modes and the simulation's announcements, for every viewer. The
+         *     socket says when the round may begin (``ready``), and tells the previous driver it no longer
+         *     drives. A reset that did not take (the grid still split, the graph changed since) is made again.
+         *     503 while the grid loads, 409 while the simulation sends no frames.
+         */
+        post: operations["demo_start"];
         delete?: never;
         options?: never;
         head?: never;
@@ -844,6 +869,52 @@ export interface components {
              * @constant
              */
             status: "ok";
+        };
+        /** DemoStartBody */
+        DemoStartBody: {
+            /**
+             * Driver
+             * @description The page load that starts the round: an id it made up. The latest to start drives the demo.
+             */
+            driver: string;
+            /**
+             * Round
+             * @description This round: an id the page made up, which the state names until the next start.
+             */
+            round: string;
+        };
+        /**
+         * DemoState
+         * @description Which page drives the demo, and whether its round may begin.
+         */
+        DemoState: {
+            /**
+             * Driver
+             * @description The page load driving the demo; none before the first start.
+             */
+            driver: string | null;
+            /**
+             * Phase
+             * @description idle: nothing started yet. preparing: the grid was reset and is settling. ready: the history is cleared, and the driver's round may begin.
+             * @enum {string}
+             */
+            phase: "idle" | "preparing" | "ready";
+            /**
+             * Round
+             * @description The round being prepared or played; none before the first start.
+             */
+            round: string | null;
+            /**
+             * Since
+             * @description When this phase began, in seconds since the epoch.
+             */
+            since: number | null;
+            /**
+             * Type
+             * @default state
+             * @constant
+             */
+            type: "state";
         };
         /**
          * ErrorNotice
@@ -2901,6 +2972,42 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["SwitchBody"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommandAck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    demo_start: {
+        parameters: {
+            query: {
+                /** @description The browser's client id -- the same value its WebSockets send, which is what makes a command apply to the pipeline the page is watching. */
+                client_id: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["DemoStartBody"];
             };
         };
         responses: {

@@ -26,6 +26,15 @@ export function savePlacement(placement: DashboardPlacement): void {
   }
 }
 
+/** Forget the choice, so the next shell opens with the default (the demo's known state). */
+export function forgetPlacement(): void {
+  try {
+    localStorage.removeItem(STORAGE_KEY)
+  } catch {
+    // Nothing kept.
+  }
+}
+
 /**
  * The placement, for a dashboard laying out its docks (`DashboardGrid`).
  *

@@ -46,13 +46,11 @@ from pswamp_models.rtsim import (
     OperateLineCommand,
     OperateSwitchCommand,
     ReconnectBranchCommand,
-    ResetSimulationCommand,
     ShortCircuitCommand,
     SimEvent,
     TripBranchCommand,
 )
 from shared import (
-    LIVE_RUNS,
     ClientId,
     CommandAck,
     SocketRegistry,
@@ -159,6 +157,12 @@ class Graph:
         """Keep what the simulation announced, and push it (the grid is loaded)."""
         await self.loaded()
         self._events.append(event)
+        await self._push()
+
+    async def clear_events(self) -> None:
+        """Forget what the simulation announced (the demo starts each round from this)."""
+        await self.loaded()
+        self._events.clear()
         await self._push()
 
     async def _push(self) -> None:
@@ -354,16 +358,25 @@ async def load_step(mrid: str, body: LoadStepBody, client_id: ClientId) -> Comma
     return _operate(LoadStepCommand(mRID=mrid, p_mw=body.p_mw, q_mvar=body.q_mvar), client_id)
 
 
-@router.post("/reset", operation_id="cim_graph_reset")
-async def reset(client_id: ClientId) -> CommandAck:
-    """Put the grid back as it was loaded: every switch as the model has it, every branch in service;
-    and the simulation, when it runs, starts over from it, every disturbance gone."""
+async def reset_grid(client_id: str) -> None:
+    """Put the grid back as it was loaded (``POST /reset``). ``HTTPException`` 503 until the grid is loaded.
+
+    The simulation starts over from it by itself: the reset is counted in the same update as the version
+    stamp, and the simulation, seeing it, builds the model again (``GraphVersion.was_reset``). It is not
+    sent a ``ResetSimulationCommand`` as well: that raced its look at the graph, which then followed the
+    reset as edits, reconnected islands that had drifted apart, and had protection trip the lines that
+    joined them, back into the graph."""
     await graph.ready()
     await graph.write(Writer.reset)
     logger.info("client %s: the grid was reset", client_id)
-    app, source = SIMULATION
-    if (app, source) in LIVE_RUNS:
-        _operate(ResetSimulationCommand(), client_id)
+
+
+@router.post("/reset", operation_id="cim_graph_reset")
+async def reset(client_id: ClientId) -> CommandAck:
+    """Put the grid back as it was loaded: every switch as the model has it, every branch in service;
+    and the simulation, when it runs, starts over from it, every disturbance gone, once it sees the
+    reset in the graph (within its look at the graph, 0.2 s), and says so (a ``SimEvent`` ``reset``)."""
+    await reset_grid(client_id)
     return CommandAck(applied="reset")
 
 

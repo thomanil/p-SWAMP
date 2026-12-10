@@ -60,6 +60,12 @@ class MeasurementWindow:
         self._k = (self._k + 1) % len(self._t)
         self.appended += 1
 
+    def restart(self) -> None:
+        """Forget the samples, keeping the layout. The generation moves, so a reader starts over as
+        at a new layout."""
+        if self.header is not None:
+            self._start(self.header)
+
     def _start(self, header: PmuHeader) -> None:
         n = max(int(round(self.seconds * header.data_rate)), 1)
         self.header = header

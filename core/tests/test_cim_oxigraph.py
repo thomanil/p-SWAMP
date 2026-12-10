@@ -82,8 +82,9 @@ def test_one_writer_one_update_and_a_reader_sees_it_once_the_stamp_moved(store):
     with reader.measure() as work:
         assert reader.from_mRID(COUPLER).open is True
     print(f"reader re-read: {work.queries} queries, {1000 * (time.perf_counter() - started):.1f} ms")
+    resets = store.resets()
     store.reset()
-    assert watch.changed() is True
+    assert watch.changed() is True and watch.was_reset is True and store.resets() == resets + 1
     refresh_expired(reader)
     assert reader.from_mRID(COUPLER).open is False
 

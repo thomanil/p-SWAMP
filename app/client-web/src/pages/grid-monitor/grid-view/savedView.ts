@@ -67,3 +67,13 @@ export function saveMode(mode: GridViewMode): void {
     // Not kept.
   }
 }
+
+/** Forget the cameras and the mode, so the next view opens fitted, in 3D (the demo's known state). */
+export function forgetView(): void {
+  try {
+    sessionStorage.removeItem(VIEW_KEY)
+    sessionStorage.removeItem(MODE_KEY)
+  } catch {
+    // Nothing kept.
+  }
+}

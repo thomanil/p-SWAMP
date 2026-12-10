@@ -1,6 +1,7 @@
 # The stack on a local minikube, applied by `uv run pswamp deploy minikube`
 # (which first builds p-swamp:latest into minikube). The base as it is, plus a
-# fixed NodePort for the server, so the browser has a stable address.
+# fixed NodePort for the server, so the browser has a stable address, and more
+# memory for Oxigraph.
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 resources:
@@ -18,3 +19,13 @@ patches:
       - op: add
         path: /spec/ports/0/nodePort
         value: 30080
+  # Oxigraph's memory: the base's 1Gi was not enough for Nordic44 over hours (a
+  # deployment's store was killed at it; a compose store reached 2.6 GiB, which
+  # Oxigraph keeps once reached). Compose sets no limit.
+  - target:
+      kind: Deployment
+      name: p-swamp-oxigraph
+    patch: |
+      - op: replace
+        path: /spec/template/spec/containers/0/resources/limits/memory
+        value: 4Gi
