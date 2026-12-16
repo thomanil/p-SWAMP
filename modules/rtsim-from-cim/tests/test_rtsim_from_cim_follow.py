@@ -10,12 +10,13 @@ import pytest
 from pswamp_core.cim import SAMPLE_GRID, CimSettings, GraphVersion, connect_reader, open_store, stage
 from pswamp_core.cim.testing import edit, reset
 from pswamp_core.command_routing import CommandRefused
-from pswamp_models.rtsim import OperateLineCommand, ResetSimulationCommand, TripBranchCommand
+from pswamp_models.rtsim import OperateLineCommand, OperateSwitchCommand, ResetSimulationCommand, TripBranchCommand
 from pswamp_modules.rtsim_from_cim.follow import Controller
 
 SETTINGS = CimSettings(cim_path=SAMPLE_GRID)
 P = "3f5e0000-0000-4000-8000-0000000000"
 BAY_BREAKER, ALPHA_BETA, LOAD, TRANSFORMER = P + "a1", P + "24", P + "33", P + "35"
+GAMMA_LINES = (P + "25", P + "26")  # Beta-Gamma, Alpha-Gamma: out, Gamma runs on its own
 
 needs_profiles = pytest.mark.skipif(not stage(SETTINGS).writable, reason="the CGMES vocabularies are not available to LazyCIM")
 
@@ -70,6 +71,62 @@ def test_a_terminal_disconnected_takes_its_line_out_live(controller):
     edit(SETTINGS, terminal, connected=True)
     controller.changes()
     assert events(controller) == [("lines", "Line", "Alpha-Beta 400 kV line", "connect", {})]
+
+
+@needs_profiles
+def test_a_reset_of_the_graph_starts_the_simulation_over_and_is_not_followed_as_edits(controller):
+    # Gamma split off while running: an island that runs on. Followed as edits, a reset reconnected it
+    # live, and protection tripped the lines that joined it, back into the graph. Seen as a reset, the
+    # model is built again from the graph as reset: nothing left out, nothing connected live.
+    for line in GAMMA_LINES:
+        terminal = next(t.mRID for t in controller.live.exporter.repo.from_mRID(line).Terminals if t.sequenceNumber == 1)
+        edit(SETTINGS, terminal, connected=False)
+    controller.changes()
+    assert not any(message[0] == "build" for message in controller.sent)
+    controller.sent.clear()
+    reset(SETTINGS)
+    said = controller.changes()
+    assert any("built again (a reset of the graph)" in line for line in said)
+    assert events(controller) == []  # the lines are not connected live
+    kind, build, *_ = controller.sent[-1]
+    assert (kind, build) == ("build", 1)
+    assert controller.live.left_out == {}  # built from the graph as reset, not as it was before
+    (announced,) = controller.reports()
+    assert (announced.kind, announced.cause, announced.mRID) == ("reset", "command", "rtsim-from-cim")
+    assert controller.reports() == []  # once
+
+
+@needs_profiles
+def test_a_command_after_a_reset_of_the_graph_finds_the_simulation_started_over(controller):
+    # A command sent once a reset is written, before the controller's next look at the graph: applied
+    # first, the start over undid it (and the breaker stayed open in the graph, closed in the simulation).
+    edit(SETTINGS, BAY_BREAKER, open=True)
+    controller.changes()
+    controller.sent.clear()
+    reset(SETTINGS)
+    said = controller.command(OperateSwitchCommand(mRID=BAY_BREAKER, open=True))  # was refused: already open
+    kinds = [message[0] for message in controller.sent]
+    assert kinds.index("build") < kinds.index("event")
+    assert events(controller) == [("switches", "Switch", "Alpha-Gamma bay breaker", "open", {})]
+    assert [event.kind for event in said][0] == "reset" and len(said) == 2  # the start over first, then the command
+    assert not any(getattr(report, "kind", None) == "reset" for report in controller.reports())  # not again
+    assert any("a reset of the graph" in line for line in controller.changes())  # said at the next look
+    assert controller.changes() == []
+
+
+@needs_profiles
+def test_protection_leaves_out_the_lines_of_a_part_left_out(controller, monkeypatch):
+    # Built on a graph that splits Gamma off (a start, or a reset, on a split grid), its lines are not
+    # in the running system: reading their current raised, and ended the controller's process.
+    monkeypatch.setattr(controller.live, "limit", lambda line, end: 1000.0)  # the sample grid has none
+    for line in GAMMA_LINES:
+        terminal = next(t.mRID for t in controller.live.exporter.repo.from_mRID(line).Terminals if t.sequenceNumber == 1)
+        edit(SETTINGS, terminal, connected=False)
+    controller.changes()
+    controller.command(ResetSimulationCommand())  # built from the graph: Gamma is left out
+    assert controller.live.left_out.get("lines") == {"Alpha-Gamma 400 kV line", "Beta-Gamma 400 kV line"}
+    assert controller.reports() == []
+    assert {line for line, _ in controller.limits} == {ALPHA_BETA}
 
 
 def _cut_off_gamma_132(controller) -> str:

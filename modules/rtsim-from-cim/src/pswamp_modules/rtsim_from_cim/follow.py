@@ -12,9 +12,14 @@ comes back for ``LiveTops`` to read.
 ``changes()`` looks at the graph's version stamp (``pswamp_core.cim.GraphVersion``: one tiny query)
 and, only when it moved, marks the profiles that change stale (SSH and SV) and has ``LiveTops``
 follow the graph (LazyCIM's ``refresh``, which reads those again and nothing else). When the stamp
-has not moved it reads nothing else.
+has not moved it reads nothing else. **A reset of the graph is not followed as edits**: the
+simulation starts over from it, as at a ``ResetSimulationCommand``, and says so (a ``SimEvent``).
+Followed, it would reconnect, live, islands that had drifted apart, and protection would trip the
+lines that join them, into the graph just put back.
 
-``command()`` applies one of the source's commands (ADR-016). An operation (a switch; the terminal
+``command()`` applies one of the source's commands (ADR-016), to the grid as the graph has it: it
+looks at the graph first, so a command sent once a reset is written finds the simulation started
+over, not undone by the start over. An operation (a switch; the terminal
 of a line that has no breaker) goes to the engine, and once a frame has run since, ``reports()``
 gives it as ``CimEdits``: what the graph's one writer should now write. A disturbance (a branch
 tripped or reconnected, a short circuit, a load step) goes to the engine only. Both are announced,
@@ -128,6 +133,10 @@ class Controller:
         self.scenario = scenario or Scenario()
         self.events = self.scenario.events
         self._started, self._next, self._sent = 0.0, 0, -1
+        #: What to announce at the next ``reports()``: the restart a reset of the graph made.
+        self._announce: list[SimEvent] = []
+        #: What a look at the graph before a command did, said at the next ``changes()``.
+        self._looked: list[str] = []
 
     @property
     def sim(self):
@@ -146,17 +155,40 @@ class Controller:
         self.runner.receive(message)
 
     def changes(self) -> list[str]:
-        """Follow what the graph changed since the last call; say what was done, one line each."""
+        """Follow what the graph changed since the last call; say what was done, one line each. A reset
+        of the graph starts the simulation over from it, announced at the next ``reports()``."""
+        said, self._looked = [*self._looked, *self._look()], []
+        return said
+
+    def _look(self) -> list[str]:
         if not self.version.changed():
             return []
         refresh_expired(self.live.exporter.repo)
-        return follow(self.live, self.runner)
+        if not self.version.was_reset:
+            return follow(self.live, self.runner)
+        # The export brought to the graph as reset, its difference never applied to the running system:
+        # it is built again from it (a restart builds from the export as it is).
+        self.live.exporter.refresh()
+        said = self._reset("a reset of the graph")
+        self._announce.append(
+            SimEvent(
+                timestamp=utcnow(), mRID=STREAM_ID, kind="reset", cause="command", sim_time=self.live.time,
+                detail="; ".join(said),
+            )
+        )  # fmt: skip
+        return said
 
     # -- commands -----------------------------------------------------------------------------
 
     def command(self, command: Command) -> list[DataModel]:
-        """Apply ``command``; return what to announce now (a ``SimEvent``). ``CommandRefused`` when it
-        does not apply: an object of another kind, or a switch already in that state."""
+        """Apply ``command`` to the grid as the graph has it now; return what to announce now (a
+        ``SimEvent``). ``CommandRefused`` when it does not apply: an object of another kind, or a switch
+        already in that state.
+
+        The graph is looked at first, so a command sent once a reset of the graph is written finds the
+        simulation started over from it: applied before, the start over would undo it. The start over is
+        announced first, with the command's own event, so that the events keep their order."""
+        self._looked += self._look()
         mrid = getattr(command, "mRID", None)
         if mrid and self._left_out(mrid):
             raise CommandRefused(
@@ -165,9 +197,11 @@ class Controller:
                 "again, as a reset of the grid does"
             )
         try:
-            return [self._apply(command)]
+            event = self._apply(command)
         except (KeyError, ValueError) as error:
             raise CommandRefused(str(error).strip("'\"")) from error
+        started_over, self._announce = self._announce, []
+        return [*started_over, event]
 
     def _left_out(self, mrid: str) -> bool:
         """Whether ``mrid`` (a row of the model, or a node) or a terminal of it is in what the running
@@ -191,7 +225,8 @@ class Controller:
         """What happened since the last call: what protection did (``SimEvent``), and what the
         simulation did that the graph should know, once the engine has applied it (``CimEdits``): the
         switches it operated, and the terminals of the lines it operated."""
-        out: list[DataModel] = self._scenario() + self._protect()
+        out: list[DataModel] = [*self._announce, *self._scenario(), *self._protect()]
+        self._announce.clear()
         for mrid, attribute, value, t in self.live.cim_changes():
             cause, request = self._causes.pop(mrid, ("command", None))
             out.append(self._edits(cause, request, t, [CimEdit(mRID=mrid, attribute=attribute, value=value)]))
@@ -392,9 +427,12 @@ class Controller:
         return sorted({b for end in (1, 2) for b in self.live.breakers_isolating(line, end)})
 
     def _limits(self) -> dict[tuple[str, int], float]:
-        """Each line end's permanent current limit, where the graph has one."""
-        found = {}
-        for mrid in self.sim.ids.get("lines", {}).values():
+        """Each line end's permanent current limit, where the graph has one, for the lines the running
+        system holds: one in a part left out when it was built has no current to read."""
+        found, left_out = {}, self.live.left_out.get("lines", ())
+        for name, mrid in self.sim.ids.get("lines", {}).items():
+            if name in left_out:
+                continue
             for end in (1, 2):
                 limit = self.live.limit(mrid, end)
                 if limit is not None:
@@ -490,18 +528,18 @@ def _watch(
 
 
 def _answer(controller: Controller, command: Command, up) -> None:
-    """Apply ``command``, and say what came of it: ``("answer", request_id, messages, refusal)``."""
+    """Apply ``command``, and say what came of it: ``("answer", request_id, messages, refusal)``; and the
+    ids of a model built again, by the command or by the look at the graph before it."""
+    build = controller.runner.build
     try:
-        messages = controller.command(command)
-    except CommandRefused as refused:
-        up.send(("answer", command.request_id, None, str(refused)))
-        return
+        messages, refused = controller.command(command), None
+    except CommandRefused as error:
+        messages, refused = None, str(error)
     except Exception as error:  # noqa: BLE001 -- said back, and the controller goes on
-        up.send(("answer", command.request_id, None, f"{type(error).__name__}: {error}"))
-        return
-    up.send(("answer", command.request_id, messages, None))
-    if isinstance(command, ResetSimulationCommand):
+        messages, refused = None, f"{type(error).__name__}: {error}"
+    if controller.runner.build != build:  # before the answer, which the server checks the next command by
         up.send(("ids", controller.sim.ids))
+    up.send(("answer", command.request_id, messages, refused))
 
 
 class ControllerProcess:

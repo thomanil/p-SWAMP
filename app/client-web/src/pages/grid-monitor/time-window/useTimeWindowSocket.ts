@@ -61,8 +61,14 @@ export function useTimeWindowSocket() {
     const buf = buffer.current
 
     if (message.mode === 'full') {
-      buf.t = message.t.map((v) => v ?? NaN)
-      buf.series = message.series.map((s) => [...s])
+      // A window that has not filled yet (the server just started, the layout
+      // changed, a demo round began) sends its empty slots first, with no time.
+      // They are left out: the chart cannot scale an axis with a NaN in it, and
+      // would draw nothing until they had rolled out, thirty seconds later.
+      let first = message.t.findIndex((v) => v !== null)
+      if (first < 0) first = message.t.length
+      buf.t = message.t.slice(first).map((v) => v ?? NaN)
+      buf.series = message.series.map((s) => s.slice(first))
       buf.channels = message.channels ?? []
       buf.capacity = message.n_samples ?? message.t.length
       // Only on a full message, i.e. on connect and on a selection change.

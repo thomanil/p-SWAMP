@@ -38,6 +38,8 @@ class AlarmStore:
     def __init__(self, limit: int = 200) -> None:
         self._alarms: OrderedDict[str, dict] = OrderedDict()
         self._limit = limit
+        #: The alarms ``clear`` forgot, oldest first: a later event for one is dropped.
+        self._forgotten: OrderedDict[str, None] = OrderedDict()
 
     def handle(self, message: dict) -> None:
         """Apply one alarm event.
@@ -49,6 +51,8 @@ class AlarmStore:
         that existing consumers depend on.
         """
         alarm_id = str(message["uuid"])
+        if alarm_id in self._forgotten:
+            return
         event_type = message.get("type", "user_message")
         time_stamp = message["time_stamp"]
         t = (
@@ -85,6 +89,19 @@ class AlarmStore:
             alarm["status"] = status
         if event_type == "not_critical":
             alarm["t_end"] = t
+
+    def clear(self) -> None:
+        """Forget every alarm. A module that still holds one open will close it later (its
+        ``not_critical``); that event is dropped, or it would bring the alarm back as a new row."""
+        for alarm_id in self._alarms:
+            self._forgotten[alarm_id] = None
+        while len(self._forgotten) > self._limit:
+            self._forgotten.popitem(last=False)
+        self._alarms.clear()
+
+    def has_open(self) -> bool:
+        """Whether any alarm is still open: no ``not_critical`` yet."""
+        return any(alarm["t_end"] is None for alarm in self._alarms.values())
 
     def retire(self, app_uuid: str, t: float, message: str) -> bool:
         """Close out every alarm ``app_uuid`` left open: that instance is gone, and will never

@@ -212,6 +212,19 @@ def test_equipment_is_read_once(store):
     assert work.queries == 0
 
 
+def test_a_reader_can_tell_a_reset_from_an_edit(store):
+    # The live simulation starts over at a reset: followed as edits, it reconnected drifted islands.
+    watch, resets = GraphVersion(store), store.resets()
+    edit = writer(store)
+    edit.from_mRID(COUPLER).open = True
+    edit.commit()
+    assert watch.changed() is True and watch.was_reset is False
+    store.reset()
+    assert store.resets() == resets + 1
+    assert watch.changed() is True and watch.was_reset is True
+    assert watch.changed() is False and watch.was_reset is False
+
+
 def test_a_reset_is_one_update_that_puts_the_ssh_profile_back(store):
     edit = writer(store)
     edit.from_mRID(COUPLER).open = True

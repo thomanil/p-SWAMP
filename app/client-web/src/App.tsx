@@ -1,6 +1,7 @@
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router'
 
 import { AppLayout } from '@/components/AppLayout'
+import { DemoHost } from '@/demo/DemoHost'
 import { BASE_PATH } from '@/lib/basePath'
 import { MonitorShell } from '@/pages/grid-monitor/MonitorShell'
 import { Overview } from '@/pages/grid-monitor/Overview'
@@ -46,56 +47,61 @@ import { IslandingDetectionPage } from '@/pages/islanding-detection/IslandingDet
  * proxy — so the paths here (and every `<NavLink to>` / `<Navigate to>`) stay
  * written as if the app owned the origin root. BASE_PATH is discovered at
  * runtime, not configured; see src/lib/basePath.ts.
+ *
+ * `DemoHost` is the self-running demo (`/?demo=1`, src/demo/): without the
+ * parameter it is the routes and nothing else.
  */
 function App() {
   return (
     <BrowserRouter basename={BASE_PATH || '/'}>
-      <Routes>
-        <Route element={<AppLayout window />}>
-          <Route element={<MonitorShell />}>
-            <Route index element={<Overview />} />
-            {DASHBOARDS.map(({ slug, Component }) => (
-              <Route key={slug} path={slug} element={<Component />} />
-            ))}
+      <DemoHost>
+        <Routes>
+          <Route element={<AppLayout window />}>
+            <Route element={<MonitorShell />}>
+              <Route index element={<Overview />} />
+              {DASHBOARDS.map(({ slug, Component }) => (
+                <Route key={slug} path={slug} element={<Component />} />
+              ))}
+            </Route>
           </Route>
-        </Route>
 
-        <Route element={<AppLayout />}>
-          {/* Full-size views of individual monitor panels. */}
-          <Route
-            path="time-window"
-            element={<MeasurementsPanel variant="focused" />}
-          />
-          <Route
-            path="phasors"
-            element={
-              <PhasorsData>
-                <PhasorsPanel variant="focused" />
-              </PhasorsData>
-            }
-          />
-          <Route
-            path="line-outage"
-            element={
-              <LineOutageData>
-                <LineOutagePanel variant="focused" />
-              </LineOutageData>
-            }
-          />
-          <Route
-            path="app-status"
-            element={<AppStatusPanel variant="focused" />}
-          />
+          <Route element={<AppLayout />}>
+            {/* Full-size views of individual monitor panels. */}
+            <Route
+              path="time-window"
+              element={<MeasurementsPanel variant="focused" />}
+            />
+            <Route
+              path="phasors"
+              element={
+                <PhasorsData>
+                  <PhasorsPanel variant="focused" />
+                </PhasorsData>
+              }
+            />
+            <Route
+              path="line-outage"
+              element={
+                <LineOutageData>
+                  <LineOutagePanel variant="focused" />
+                </LineOutageData>
+              }
+            />
+            <Route
+              path="app-status"
+              element={<AppStatusPanel variant="focused" />}
+            />
 
-          {/* Scaffold demo, unrelated to the p-SWAMP pipeline. */}
-          <Route path="pmu-test-streamer" element={<PmuTestStreamerPage />} />
+            {/* Scaffold demo, unrelated to the p-SWAMP pipeline. */}
+            <Route path="pmu-test-streamer" element={<PmuTestStreamerPage />} />
 
-          <Route path="reference-subapp" element={<ReferenceSubappPage />} />
-          <Route path="cim-graph" element={<CimGraphPage />} />
-          <Route path="islanding-detection" element={<IslandingDetectionPage />} />
-          <Route path="*" element={<Navigate to="/" replace />} />
-        </Route>
-      </Routes>
+            <Route path="reference-subapp" element={<ReferenceSubappPage />} />
+            <Route path="cim-graph" element={<CimGraphPage />} />
+            <Route path="islanding-detection" element={<IslandingDetectionPage />} />
+            <Route path="*" element={<Navigate to="/" replace />} />
+          </Route>
+        </Routes>
+      </DemoHost>
     </BrowserRouter>
   )
 }

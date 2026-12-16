@@ -31,7 +31,7 @@ through `LiveTops`:
 | `ShortCircuitCommand(mRID, y)`, `ClearShortCircuitCommand` (a connectivity node) | a fault at the node's bus, through `y` | never |
 | `LoadStepCommand(mRID, p_mw, q_mvar)` | the load's power set | never |
 | `FaultAndClearCommand(mRID, end, clear_ms, y)` (a line) | a fault at the bus of that end now; after `clear_ms` the breakers that isolate the line open (the line itself where it has none) and the fault goes, on time to the integration step | the breakers, or the terminal, as protection's; never the fault |
-| `ResetSimulationCommand` | the model built again from the graph: every disturbance gone | nothing changes in the graph |
+| `ResetSimulationCommand` | the model built again from the graph: every disturbance gone | nothing changes in the graph; a reset of the graph does this by itself (below) |
 
 A command for an object the running model does not have, or a switch already in that state, is
 refused; so is any command while the simulation does not run.
@@ -185,6 +185,7 @@ the TOPS system the **engine** steps in a process of its own (`process.py`, `eng
 | a line's or a transformer's terminal disconnected or connected again | the branch disconnected or connected (TOPS event), live, also when it cuts a part of the grid off or joins it again: that part runs on as an island, at its own frequency |
 | a machine's voltage or power set-point | its exciter's or governor's bias moved (or its mechanical power, with no governor), live |
 | a part left out when the model was built (below) joined to the grid again; equipment added | the model is built again and the simulation starts over at steady state, the clock running on (logged; a model that cannot be built leaves the simulation as it was) |
+| the graph reset (`Store.reset`, `POST /api/cim-graph/reset`), seen by its count beside the stamp (`GraphVersion.was_reset`) | as a `ResetSimulationCommand`: the model built again from the graph, every disturbance gone, announced as a `SimEvent` (`reset`, cause `command`). Never followed as edits: that reconnected, live, islands that had drifted apart, and protection tripped the lines that joined them, back into the graph. The graph is looked at before each command too, so a command sent after the reset finds the simulation started over |
 | anything else | logged as not followed live |
 
 ## The model

@@ -434,11 +434,12 @@ Key invariants to preserve:
   recording, no auth, no secrets, nothing persisted, and a reload undoes any of
   it. Narrow it to the dev origins the moment anything real sits behind an
   endpoint — live PMU data, a store that outlives the process, or any notion of a
-  user. **Two apps are the exception to "touches only that client's
+  user. **Three apps are the exception to "touches only that client's
   replay":** the CIM graph app's graph is shared, so any page on any origin that
-  can reach the server can open a breaker for every visitor (ADR-014), and the
+  can reach the server can open a breaker for every visitor (ADR-014), the
   grid monitor's alarm list is shared, so it can acknowledge or annotate an alarm
-  for every viewer. Accepted for now (the grid is sample data, `POST
+  for every viewer, and the demo's `POST /api/demo/start` resets the grid and
+  clears that alarm list for every viewer. Accepted for now (the grid is sample data, `POST
   /api/cim-graph/reset` puts it back, and a restart clears the alarms); narrow CORS
   and add authentication before this serves anyone who should not drive the grid.
 - **One cheap probe.** `GET /healthz` is both the liveness and readiness probe (and
@@ -729,7 +730,11 @@ The web side is the **CIM graph app** (`app/server-python/src/cim_graph/`, page
   trip and its reconnection, a short circuit at a connectivity node and its clearing, a fault on a
   line cleared by its protection, a load step (`/branches/{mrid}/trip`, `/nodes/{mrid}/short-circuit`,
   `/lines/{mrid}/fault`, `/loads/{mrid}/step`, ...). The graph never hears of one; what protection
-  opens about it, it does. A reset writes the SSH profile back and restarts the simulation.
+  opens about it, it does. A reset writes the SSH profile back, counted in the same update
+  (`Store.resets`), and nothing else: the simulation, seeing the count move (`GraphVersion.was_reset`),
+  builds the model again from the graph. Don't send a `ResetSimulationCommand` with it, nor let the
+  simulation follow a reset as edits: either way it reconnected, live, islands that had drifted
+  apart, and protection tripped the lines that joined them, back into the graph just reset.
 - **It writes what the simulation reports**, and nothing else: it subscribes to `CimEdits` on the
   transport (`live.rtsim`) and applies them through `Writer.apply`, all or nothing, one update,
   for the properties `grid.ALLOWED` that producer (rtsim: `Switch.open`, `ACDCTerminal.connected`).
@@ -986,6 +991,46 @@ split.
 **Nothing happens on its own**, unless `RTSIM_LOAD_NOISE` is on (off by default, and in CI). The live
 grid is steady until someone operates it on the CIM graph page (or `POST /api/cim-graph/lines/{mrid}`); a test that wants
 a disturbance makes one and puts the grid back (`POST /api/cim-graph/reset`).
+
+## The self-running demo
+
+**What.** `/?demo=1` plays a scripted tour of the grid monitor, and loops: for a
+screen that demonstrates p-SWAMP on its own. Each round starts from a reset grid
+and an empty alarm list, then points at the docks (a callout beside each), splits
+the grid on the grid page, opens the islanding alarm and shows the oscillations
+dashboard. Without the parameter none of it loads (`lazy()` in `DemoHost`).
+
+**Where.** `app/client-web/src/demo/`: `tour.ts` is the script, `targets.ts` what
+it operates on each grid it knows (Nordic44: Finland, by `420GRUNDFOR-OULU` and
+`420PORJUS-OULU`; the sample grid: Gamma), `driver.ts` the API the script is
+written in (`goto`, `say`, `click`, `waitFor`), `DemoRunner.tsx` the loop.
+`app/server-python/src/demo/` is its backend (`POST /api/demo/start`,
+`/api/demo/ws`); `e2e/demo.spec.ts` its spec.
+
+**Rules.**
+
+- **The browser drives it, as a visitor would.** A click is a DOM event on what
+  the page already labels (dock titles, `data-testid`s, as the e2e specs find
+  them). Renaming one breaks the tour, not the build: run the spec.
+- **The latest page load drives it.** The grid is everyone's, so each start names
+  its page (`driver`) and its round (`round`). The socket tells every demo page
+  who drives; one that no longer does stops, and says so. A trusted pointer, key,
+  wheel or touch event pauses the tour; 30 seconds without one starts a new round.
+- **The known state is the server's to make, and checked.** `POST /start` refuses
+  until the grid can be reset (503 while it loads, 409 without frames), resets it
+  (`cim_graph.api.reset_grid`), then checks that the reset took: the simulation
+  said it started over, the graph is as the reset left it, an islanding assessment
+  made since finds the grid whole, no alarm is open, and at least 10 s have passed
+  (about 25 s on Nordic44). A reset that has not taken in 45 s is made again, at
+  once if the graph changed, up to three times. Then it calls
+  `LIVE.clear_history()` (alarms, outage log, modes, the measurement window) and
+  clears the CIM graph app's events. The wait for the alarms matters: a module that
+  still holds an alarm open raises no new one for the next island.
+  `AlarmStore.clear` drops that alarm's late `not_critical`. The page then forgets
+  its kept view (placement, camera, 2D/3D) and remounts every route.
+- **`demo/` is the one app package that drives others** (`cim_graph`,
+  `grid_monitor.live`). Nothing imports it.
+- A demo page holds one socket more than the counts above (`/api/demo/ws`).
 
 ## Adding a p-SWAMP view
 

@@ -48,6 +48,7 @@ import reference_subapp
 import shared
 import cim_graph
 import cim_live
+import demo
 import islanding_detection
 from api_contract import AppEntry
 
@@ -156,6 +157,12 @@ APPS = [
         "islanding-detection",
         islanding_detection,
         "Islanding detection over a time window of the stations' frequencies.",
+    ),
+    AppEntry(
+        "demo",
+        demo,
+        "The self-running demo (/?demo=1): which page drives it, and the reset of the grid and of "
+        "the history every viewer sees that each round starts from.",
     ),
 ]
 
