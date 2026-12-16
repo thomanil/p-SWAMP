@@ -46,6 +46,7 @@ import grid_monitor.time_window
 import pmu_test_streamer
 import reference_subapp
 import shared
+from pswamp_web import heap
 import cim_graph
 import cim_live
 import islanding_detection
@@ -67,8 +68,13 @@ logger = shared.get_logger("server")
 # for every panel of the grid monitor, which its page packages below read. It
 # subscribes before the apps start, so it hears the run from its first frame;
 # the run itself is started by islanding_detection, which serves that pipeline.
+#
+# heap freezes the process's long-lived heap (the grid, read by the CIM graph's
+# writer and readers) every PSWAMP_GC_FREEZE_PERIOD, so that a full garbage
+# collection does not stop the event loop for a fifth of a second every few
+# seconds (pswamp_web/heap.py). Entered first: it touches nothing of the others.
 
-SERVICES = [shared, grid_monitor]
+SERVICES = [heap, shared, grid_monitor]
 
 # --- the app registry -------------------------------------------------------
 #

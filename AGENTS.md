@@ -347,6 +347,18 @@ Key invariants to preserve:
   `GraphWatch` thread is no exception: it only asks the store and moves an integer
   on, which a module compares before its next call; it touches no loop and no
   repository.)
+- **The garbage collector stops the loop too, so the server's heap is frozen.**
+  The grid that the CIM graph's writer and readers hold is about a million
+  objects tracked by the collector (Nordic44), and every full collection walked
+  them all: about 200 ms with the loop stopped, every few seconds, so every
+  socket stalled and `/healthz` answered late. `pswamp_web/heap.py` (a
+  `SERVICES` entry) does `unfreeze`, collect, `freeze` at 30 s and then doubling
+  up to `PSWAMP_GC_FREEZE_PERIOD` (600 s; `0` turns it off), so a full collection
+  walks only what came since. A frozen object that becomes garbage in a cycle
+  is reclaimed at the next refreeze, so nothing is kept longer than a period.
+  Before changing it, measure with `uv run pswamp test load`: its stalls and its
+  `/healthz` p99 are what this moved (8 clients: 38 stalls → 0 when frozen by
+  hand, p99 127 → 15 ms).
 - **All of a browser's sockets share one client id.** It is generated once per
   browser profile and persisted in `localStorage` (`src/lib/clientId.ts`), *not*
   rolled per hook, so a page whose several sockets read one per-client run (the
