@@ -97,7 +97,7 @@ if TYPE_CHECKING:
 
     from .subscription import Sink
 
-__all__ = ["GAP_REPORT_EVERY_S", "GAP_SETTING", "PLAYBACK_COMMANDS", "Playable"]
+__all__ = ["GAP_REPORT_EVERY_S", "GAP_SETTING", "PLAYBACK_COMMANDS", "Playable", "playback_refusal"]
 
 logger = get_logger("pswamp_core.playable")
 
@@ -223,18 +223,9 @@ class Playable:
     def validate(self, command: Command) -> None:
         """Raise ``CommandRefused`` if ``command`` does not apply now. The
         web API calls this before publishing a command: a refusal is its 409."""
-        if not isinstance(command, PLAYBACK_COMMANDS):
-            raise CommandRefused(f"{command.name} is not a playback command")
-        coverage = getattr(self, "_pl_coverage", None)
-        needs_coverage = isinstance(command, SeekCommand) or (isinstance(command, StepCommand) and command.n < 0)
-        if needs_coverage and coverage is None:
-            raise CommandRefused(f"cannot {command.name}: the source reports nothing to seek in")
-        if isinstance(command, SeekCommand):
-            # Before the start is fine: the seek lands on the first frame.
-            if coverage.end is not None and command.at >= coverage.end:
-                raise CommandRefused(f"{_utc(command.at)} UTC lies past the end of the recording, {_utc(coverage.end)} UTC")
-            if command.until is not None and command.until <= coverage.start:
-                raise CommandRefused(f"the chunk ends at {_utc(command.until)} UTC, before the recording starts")
+        refusal = playback_refusal(command, getattr(self, "_pl_coverage", None))
+        if refusal is not None:
+            raise CommandRefused(refusal)
 
     async def ahandle(self, command: Command) -> None:
         """Queue ``command`` for the task, and wait until it is applied. It is
@@ -499,6 +490,26 @@ class Playable:
 
     def _pl_publish_status(self) -> None:
         self._pl_sink.publish(self.status())
+
+
+def playback_refusal(command: Command, coverage: TimeRange | None) -> str | None:
+    """Why a playable source refuses the playback ``command`` now, or ``None``: what
+    ``Playable.validate`` checks, from the source's coverage alone (``PlayerStatus`` carries it),
+    so that the relay of a run hosted elsewhere refuses what the run would
+    (``pswamp_core.active_source.player_refusal``)."""
+    if not isinstance(command, PLAYBACK_COMMANDS):
+        return f"{command.name} is not a playback command"
+    needs_coverage = isinstance(command, SeekCommand) or (isinstance(command, StepCommand) and command.n < 0)
+    if needs_coverage and coverage is None:
+        return f"cannot {command.name}: the source reports nothing to seek in"
+    if isinstance(command, SeekCommand):
+        assert coverage is not None  # needs_coverage
+        # Before the start is fine: the seek lands on the first frame.
+        if coverage.end is not None and command.at >= coverage.end:
+            return f"{_utc(command.at)} UTC lies past the end of the recording, {_utc(coverage.end)} UTC"
+        if command.until is not None and command.until <= coverage.start:
+            return f"the chunk ends at {_utc(command.until)} UTC, before the recording starts"
+    return None
 
 
 def _utc(moment: datetime) -> str:

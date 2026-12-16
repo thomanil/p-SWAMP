@@ -56,17 +56,19 @@ from pswamp_models.player import PlayerCommand, PlayerStatus, SpeedCommand, Swit
 
 from .command_routing import CommandRefused
 from .log import get_logger
-from .playable import PLAYBACK_COMMANDS, Playable
+from .playable import PLAYBACK_COMMANDS, Playable, playback_refusal
 from .util.tasks import cancel_and_wait
 from .util.time import utcnow
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from datetime import datetime
 
     from .sources import SourceModule, SourceSet, SourceStream
     from .subscription import Sink
+    from .time_range import TimeRange
 
-__all__ = ["ROUTER_COMMANDS", "ActiveSource"]
+__all__ = ["ROUTER_COMMANDS", "ActiveSource", "player_refusal"]
 
 logger = get_logger("pswamp_core.active_source")
 
@@ -77,6 +79,28 @@ ROUTER_COMMANDS: tuple[type[PlayerCommand], ...] = (*PLAYBACK_COMMANDS, SwitchSo
 #: to ``_MAX_REOPEN_S`` while it keeps failing; a feed that ran for
 #: ``_MAX_REOPEN_S`` before failing starts the wait over.
 _REOPEN_S, _MAX_REOPEN_S = 1.0, 30.0
+
+
+def player_refusal(
+    command: Command, *, sources: Sequence[str], source: str, live: bool, playable: bool, coverage: TimeRange | None
+) -> str | None:
+    """Why a run's player refuses a switch or a playback ``command`` now, or ``None``: the
+    checks ``ActiveSource.validate`` makes, from what a run's ``PlayerStatus`` says (its
+    ``sources``, the active ``source``, whether it is ``live``, whether it is ``playable``, and
+    its ``coverage``). The relay of a run hosted in a run worker refuses with it what the run's
+    router would (``pswamp_core.run_workers``), at once, as the web API's 409; the router checks
+    again when the command arrives."""
+    if isinstance(command, SwitchSourceCommand):
+        if command.source not in sources:
+            return f"no source named {command.source!r}; the sources are {list(sources)}"
+        return None
+    if not isinstance(command, PLAYBACK_COMMANDS):
+        return f"{command.name} is not a player command"
+    if not playable:
+        if live:
+            return f"{command.name} does not apply to a live source"
+        return f"{command.name} does not apply: {source} is not playable"
+    return playback_refusal(command, coverage)
 
 
 class ActiveSource:
@@ -164,23 +188,25 @@ class ActiveSource:
     def validate(self, command: Command) -> None:
         """Raise ``CommandRefused`` if ``command`` does not apply now. The
         web API calls this before publishing a command: a refusal is its 409."""
-        if isinstance(command, SwitchSourceCommand):
-            if command.source not in self._sources.sources:
-                raise CommandRefused(f"no source named {command.source!r}; the sources are {self._sources.sources}")
-            return
-        owner = self._owner(command)
+        owner = None if isinstance(command, SwitchSourceCommand) else self._owner(command)
         if owner is not None:
             if owner is not self._sources.active or self._pump is None:
                 raise CommandRefused(f"{command.name} is for {owner.source}, which is not running here")
             owner.validate(command)
             return
-        if not isinstance(command, PLAYBACK_COMMANDS):
-            raise CommandRefused(f"{command.name} is not a player command")
-        if self._playable is None:
-            if self._sources.live:
-                raise CommandRefused(f"{command.name} does not apply to a live source")
-            raise CommandRefused(f"{command.name} does not apply: {self._sources.source} is not playable")
-        self._playable.validate(command)
+        if self._playable is not None and isinstance(command, PLAYBACK_COMMANDS):
+            self._playable.validate(command)  # the source's own check, which player_refusal's ends in
+            return
+        refusal = player_refusal(
+            command,
+            sources=self._sources.sources,
+            source=self._sources.source,
+            live=self._sources.live,
+            playable=self._playable is not None,
+            coverage=None,
+        )
+        if refusal is not None:
+            raise CommandRefused(refusal)
 
     async def handle(self, command: Command) -> None:
         """Apply ``command``: a switch here, a playback command in the active
