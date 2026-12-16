@@ -39,6 +39,7 @@ import asyncio
 import cmath
 import collections
 import contextlib
+import functools
 import itertools
 import math
 from collections.abc import AsyncIterator, AsyncGenerator
@@ -102,81 +103,90 @@ _STATION_COLUMNS = (
 _PHASE_OFFSET_DEG = {"L1": 0.0, "L2": -120.0, "L3": 120.0}
 
 
-def _voltage_groups(phasors: list[PhasorLike]) -> list[tuple[int, dict[str, PhasorLike]]]:
-    """The voltage phasors by station, level and bank: ``(kv, {phase: phasor})`` each."""
-    groups: dict[tuple, tuple[int, dict[str, PhasorLike]]] = {}
+#: Each phase's rotation in the positive sequence as a unit phasor, ``rect(1, offset)``: made once.
+_SHIFT = {phase: cmath.rect(1.0, math.radians(offset)) for phase, offset in _PHASE_OFFSET_DEG.items()}
+_ROOT3 = math.sqrt(3)
+
+
+@functools.lru_cache(maxsize=1 << 16)
+def _feeder_name(name: str, phase: str) -> str:
+    """A current phasor's name less its phase: the feeder it belongs to. The names repeat every frame."""
+    return name.removesuffix(f"_{phase}")
+
+
+def _summary(phasors: list[PhasorLike]) -> tuple[float | None, float | None, float | None, float | None]:
+    """What a station's frame columns say of its phasors, in one pass over them: ``(P, Q,
+    v_dev, VUF)``. A phasor without a magnitude, or with one of zero, is missing.
+
+    - **P, Q**: active (W) and reactive (var) power through the station: the larger of what its
+      feeders bring in and what they take out (``_through``); ``None`` without a feeder. A feeder
+      is the current phasors of one station, level and bank whose names differ only by phase.
+      Each current is paired with the voltage phasor of the same station, level and phase (the
+      first, if several) to give that phase's complex power ``S = V * conj(I)``, so
+      ``P = V I cos(a)`` and ``Q = V I sin(a)`` with ``a`` the voltage angle minus the current
+      angle. A feeder's power is the sum over its phases; a current with no voltage is skipped.
+    - **v_dev**: percent by which a voltage magnitude (V, phase to neutral) misses the nominal
+      ``kv / sqrt(3)`` of its level; the one furthest off, with its sign.
+    - **VUF**: percent, negative-sequence over positive-sequence voltage, the worst of the
+      levels (the voltage phasors by station, level and bank). A level missing a phase, or a
+      phase without an angle, has none. The service's phase rotation is the positive one.
+
+    One pass, not one per column: this runs for every station of every frame, on the event
+    loop, and was most of what a frame cost the server."""
+    deviation: float | None = None
+    furthest = -1.0  # abs(deviation)
+    levels: dict[tuple, dict[str, PhasorLike]] = {}
+    voltage_of: dict[tuple, PhasorLike] = {}
+    currents: list[PhasorLike] = []
     for phasor in phasors:
+        magnitude = phasor.magnitude
+        if magnitude is None or not magnitude > 0:
+            continue
         if phasor.kind == "U":
-            groups.setdefault((phasor.station, phasor.kv, phasor.bank), (phasor.kv, {}))[1][phasor.phase] = phasor
-    return list(groups.values())
-
-
-def _sequences(group: dict[str, PhasorLike]) -> tuple[complex, complex] | None:
-    """The positive and the negative sequence phasor (V, phase to neutral) of a complete
-    group, with the service's phase rotation as the positive one; ``None`` if a phase is missing."""
-    if group.keys() != _PHASE_OFFSET_DEG.keys():
-        return None
-    positive = negative = 0j
-    for phase, phasor in group.items():
-        if phasor.magnitude is None or phasor.angle is None:
-            return None
-        voltage = cmath.rect(phasor.magnitude, math.radians(phasor.angle))
-        shift = cmath.rect(1.0, math.radians(_PHASE_OFFSET_DEG[phase]))
-        positive += voltage / shift
-        negative += voltage * shift
-    return positive / 3, negative / 3
-
-
-def _voltage_unbalance(phasors: list[PhasorLike]) -> float | None:
-    """Percent: negative-sequence over positive-sequence voltage; the worst of the levels."""
-    ratios = []
-    for _, group in _voltage_groups(phasors):
-        sequences = _sequences(group)
-        if sequences is not None and abs(sequences[0]) > 0:
-            ratios.append(abs(sequences[1]) / abs(sequences[0]) * 100)
-    return max(ratios, default=None)
-
-
-def _voltage_deviation(phasors: list[PhasorLike]) -> float | None:
-    """Percent by which a voltage magnitude (V, phase to neutral) misses the nominal
-    ``kv / sqrt(3)`` of its level; the one furthest off, with its sign."""
-    return max(
-        ((phasor.magnitude / (phasor.kv * 1000 / math.sqrt(3)) - 1) * 100
-         for phasor in phasors if phasor.kind == "U" and phasor.kv > 0 and phasor.magnitude is not None),
-        key=abs,
-        default=None,
-    )
-
-
-def _feeder_flows(phasors: list[PhasorLike]) -> list[tuple[float, float]]:
-    """Three-phase active (W) and reactive (var) power of each feeder, as ``(P, Q)``.
-
-    A feeder is the current phasors of one station, level and bank whose names differ only
-    by phase. Each current is paired with the voltage phasor of the same station, level and
-    phase (the first, if several) to give that phase's complex power ``S = V * conj(I)``, so
-    ``P = V I cos(a)`` and ``Q = V I sin(a)`` with ``a`` the voltage angle minus the current
-    angle. A feeder's power is the sum over its phases; a current with no voltage is skipped.
-    """
-    voltage_of: dict[tuple[str, int, str], PhasorLike] = {}
-    for phasor in phasors:
-        if phasor.kind == "U" and phasor.magnitude is not None and phasor.angle is not None:
-            voltage_of.setdefault((phasor.station, phasor.kv, phasor.phase), phasor)
+            kv = phasor.kv
+            if kv > 0:
+                off = (magnitude / (kv * 1000 / _ROOT3) - 1) * 100
+                if abs(off) > furthest:
+                    deviation, furthest = off, abs(off)
+            levels.setdefault((phasor.station, kv, phasor.bank), {})[phasor.phase] = phasor
+            if phasor.angle is not None:
+                voltage_of.setdefault((phasor.station, kv, phasor.phase), phasor)
+        elif phasor.kind == "I" and phasor.angle is not None:
+            currents.append(phasor)
 
     power_of: dict[tuple, complex] = {}  # feeder -> complex power in VA
-    for current in phasors:
-        if current.kind != "I" or current.magnitude is None or current.angle is None:
-            continue
+    for current in currents:
         voltage = voltage_of.get((current.station, current.kv, current.phase))
-        if voltage is None or voltage.magnitude is None or voltage.angle is None:
+        if voltage is None:
             continue
-        feeder = (current.station, current.kv, current.bank, current.name.removesuffix(f"_{current.phase}"))
-        phase_power = cmath.rect(
-            voltage.magnitude * current.magnitude,
-            math.radians(voltage.angle - current.angle),
-        )
+        feeder = (current.station, current.kv, current.bank, _feeder_name(current.name, current.phase))
+        phase_power = cmath.rect(voltage.magnitude * current.magnitude, math.radians(voltage.angle - current.angle))
         power_of[feeder] = power_of.get(feeder, 0j) + phase_power
+    if power_of:
+        active = _through([power.real for power in power_of.values()])
+        reactive = _through([power.imag for power in power_of.values()])
+    else:
+        active = reactive = None
 
-    return [(power.real, power.imag) for power in power_of.values()]
+    unbalance: float | None = None
+    for level in levels.values():
+        if level.keys() != _SHIFT.keys():
+            continue
+        positive = negative = 0j
+        for phase, phasor in level.items():
+            if phasor.angle is None:
+                break
+            voltage = cmath.rect(phasor.magnitude, math.radians(phasor.angle))
+            shift = _SHIFT[phase]
+            positive += voltage / shift
+            negative += voltage * shift
+        else:
+            positive, negative = positive / 3, negative / 3
+            if abs(positive) > 0:
+                ratio = abs(negative) / abs(positive) * 100
+                if unbalance is None or ratio > unbalance:
+                    unbalance = ratio
+    return active, reactive, deviation, unbalance
 
 
 def _through(flows: list[float]) -> float:
@@ -185,12 +195,6 @@ def _through(flows: list[float]) -> float:
     return max(sum(f for f in flows if f > 0), -sum(f for f in flows if f < 0))
 
 
-def _power(phasors: list[PhasorLike]) -> tuple[float | None, float | None]:
-    """Active (MW) and reactive (Mvar) power through the station; ``None`` without a feeder."""
-    flows = _feeder_flows(phasors)
-    if not flows:
-        return None, None
-    return _through([active for active, _ in flows]), _through([reactive for _, reactive in flows])
 
 
 class RemoteHistory(Playable, SourceModule):
@@ -222,6 +226,9 @@ class RemoteHistory(Playable, SourceModule):
         if not isinstance(self.page, int) or self.page < 1:
             raise ValueError(f"{type(self).__name__}: PAGE must be a positive number of records, not {self.page!r}")
         self.rate: float | None = None  # frames/s: measured once, by the first read, then kept
+        #: The last frame's stations and rate, and its header, which a frame of the same stations reuses.
+        self._layout: tuple | None = None
+        self._header: PmuHeader | None = None
         self._http_client = http_client
 
 
@@ -344,7 +351,7 @@ class RemoteHistory(Playable, SourceModule):
                 await response.aread()
                 raise RuntimeError(f"{self.source}: query refused: HTTP {response.status_code} {response.text[:200]}")
             chunks = response.aiter_bytes()
-            ready: collections.deque[bytes] = collections.deque()  # whole lines, not yet read
+            ready: collections.deque[Any] = collections.deque()  # decoded lines, not yet read
             pending = b""  # the start of a line whose end has not arrived
             exhausted = False
             sent = 0
@@ -356,9 +363,10 @@ class RemoteHistory(Playable, SourceModule):
                 carried = None
                 async with asyncio.timeout(self.timeout):
                     while True:
-                        # Lines are cut here out of the chunks as they arrive (one chunk may hold
-                        # several lines, or end in the middle of one), which is cheaper than
-                        # httpx's text decoding and line splitting: the lines go to msgspec as bytes.
+                        # The complete lines of each chunk as it arrives (one chunk may hold
+                        # several lines, or end in the middle of one) go to msgspec as bytes, in
+                        # one call: cheaper than httpx's text decoding and line splitting, and
+                        # than a call per line.
                         while not ready:
                             if exhausted:
                                 raise RuntimeError(f"{self.source}: the answer to request {request_id} stopped without an end line")
@@ -366,15 +374,13 @@ class RemoteHistory(Playable, SourceModule):
                                 chunk = await anext(chunks)
                             except StopAsyncIteration:
                                 exhausted = True
-                                ready.append(pending)  # a last line with no newline
+                                ready.extend(self._decode_lines(pending, request_id))  # a last line with no newline
                                 pending = b""
                                 continue
-                            *complete, pending = (pending + chunk).split(b"\n")
-                            ready.extend(complete)
-                        line = ready.popleft()
-                        if not line.strip():
-                            continue
-                        record = self._parse(line, request_id)
+                            complete, newline, pending = (pending + chunk).rpartition(b"\n")
+                            if newline:
+                                ready.extend(self._decode_lines(complete, request_id))
+                        record = self._read(ready.popleft(), request_id)
                         if record is None:  # the end line
                             finished = True
                             break
@@ -397,10 +403,39 @@ class RemoteHistory(Playable, SourceModule):
         try:
             result = _LINE.decode(line)
         except msgspec.DecodeError as error:
-            raise RuntimeError(
-                f"{self.source}: request {request_id}: a line the contract does not describe "
-                f"({error}): {line[:200].decode('utf-8', 'replace')}"
-            ) from error
+            raise self._undescribed(line, error, request_id) from error
+        return self._read(result, request_id)
+
+
+    def _decode_lines(self, lines: bytes, request_id: str) -> list[Any]:
+        """Every line of ``lines`` decoded, blank ones skipped, for ``_read`` in order. A line the
+        contract does not describe is kept where it stands as the error it raises, so what comes
+        before it is still read, as it would be one line at a time."""
+        try:
+            return _LINE.decode_lines(lines)
+        except msgspec.DecodeError:
+            pass
+        decoded: list[Any] = []
+        for line in lines.split(b"\n"):
+            if line.strip():
+                try:
+                    decoded.append(_LINE.decode(line))
+                except msgspec.DecodeError as error:
+                    decoded.append(self._undescribed(line, error, request_id))
+                    break  # the stream fails there
+        return decoded
+
+
+    def _undescribed(self, line: bytes, error: Exception, request_id: str) -> RuntimeError:
+        return RuntimeError(
+            f"{self.source}: request {request_id}: a line the contract does not describe "
+            f"({error}): {line[:200].decode('utf-8', 'replace')}"
+        )
+
+
+    def _read(self, result: Any, request_id: str) -> _Record | None:
+        """A decoded line as a ``_Record``; ``None`` for the end line; an error line, or a line
+        that did not decode (``_decode_lines``), fails the stream."""
         if isinstance(result, _RecordLine):
             record = result.msg
             if record.ts.tzinfo is not timezone.utc:
@@ -408,6 +443,8 @@ class RemoteHistory(Playable, SourceModule):
             return record
         if isinstance(result, _ErrorLine):
             raise RuntimeError(f"{self.source}: request {request_id} failed at the service: {result.msg.message}")
+        if isinstance(result, Exception):
+            raise result
         return None
 
 
@@ -421,28 +458,30 @@ class RemoteHistory(Playable, SourceModule):
             if record.id in seen:
                 raise RuntimeError(f"{self.source}: duplicate station {record.id!r} at {record.ts}")
             seen.add(record.id)
-            phasors = [phasor for phasor in record.phasors if phasor.magnitude is not None and phasor.magnitude > 0]
-            active, reactive = _power(phasors)
+            active, reactive, deviation, unbalance = _summary(record.phasors)
             station.extend([record.id] * len(_STATION_COLUMNS))
             values.extend([
                 record.frequency,  # Hz
                 record.rocof,      # Hz/s
                 None if active   is None else active   / 1e6,  # MW
                 None if reactive is None else reactive / 1e6,  # Mvar
-                _voltage_deviation(phasors),  # %
-                _voltage_unbalance(phasors),  # %
+                deviation,  # %
+                unbalance,  # %
             ])
-        return PmuFrame(
-            timestamp=ensure_utc(records[0].ts), mRID=self.source,
-            header=PmuHeader(
+        # Frames of the same stations share one header: validated once, and its header_id
+        # (a hash over every column's labels) computed once, here and wherever it is read.
+        layout = (rate, *(record.id for record in records))
+        header = self._header if layout == self._layout else None
+        if header is None:
+            header = PmuHeader(
                 station=station,
                 channel=measurements * len(records),
                 measurement=measurements * len(records),
                 units=units * len(records),
                 data_rate=rate,
-            ),
-            values=values,
-        )
+            )
+            self._layout, self._header = layout, header
+        return PmuFrame(timestamp=ensure_utc(records[0].ts), mRID=self.source, header=header, values=values)
 
 
 def _data_rate(groups: list[list[_Record]]) -> float | None:

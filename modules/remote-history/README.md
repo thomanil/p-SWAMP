@@ -55,11 +55,16 @@ A phasor with magnitude 0 or `null` is taken as missing and left out of every co
 A `null` angle excludes the phase from power and unbalance, but its magnitude still
 contributes to voltage deviation.
 
-The service is trusted: a line is decoded by `msgspec` straight into the fields the source
-uses, with no pydantic model per record (the largest cost of reading). `msgspec` checks the
-types of those fields, ignores the others, and does not check what they mean. A line that
-lacks a field the source uses, has one of the wrong type, or has an unknown `kind` fails the
-stream naming the request and the line.
+The service is trusted: the lines are decoded by `msgspec` straight into the fields the source
+uses, with no pydantic model per record (the largest cost of reading), all the whole lines of
+an arriving chunk in one call. `msgspec` checks the types of those fields, ignores the others,
+and does not check what they mean. A line that lacks a field the source uses, has one of the
+wrong type, or has an unknown `kind` fails the stream naming the request and the line, after
+the timestamps before it.
+
+Frames of the same stations share one header: a frame of 122 stations has 732 columns, and
+its header is validated, and the hash that identifies it computed, once rather than per
+frame. A frame's values are computed in one pass over each station's phasors.
 
 A page includes every station at its final timestamp, even if this exceeds
 `page`. A full page is followed by a query from one
