@@ -178,3 +178,28 @@ def test_a_range_summary_arrives_on_the_socket_and_a_refusal_as_an_error(server)
         assert state["summary"]["result"]["frames"] == 20
         live = {"source": "live", "start": at(0), "end": at(1)}
         assert server.post("/api/pmu-test-streamer/summary?client_id=302", json=live).status_code == 200  # checked where it runs
+
+
+def test_a_playing_replay_sends_one_message_per_frame_with_its_stats(server):
+    """A module's result comes back a little after its frame: while playing, it waits for the
+    next frame and goes in that frame's message, instead of a message of its own with the whole
+    frame again. Paused, it goes at once."""
+    with server.websocket_connect("/api/pmu-test-streamer/ws?client_id=107") as ws:
+        ws.receive_json()
+        server.post("/api/pmu-test-streamer/playback/speed?client_id=107", json={"speed": 2})
+        body = {"at": at(0), "until": at(2.5), "play": True}  # 50 frames; a replay loops at its end
+        server.post("/api/pmu-test-streamer/playback/seek?client_id=107", json=body)
+        messages = []
+        while not (messages and messages[-1]["player"]["ended"]):
+            messages.append(ws.receive_json())
+            assert len(messages) < 400, "the replay never ended"
+        frames = {m["frame"]["timestamp"] for m in messages}
+        playing = [m for m in messages if not m["player"]["paused"]]
+        assert len(frames) >= 45
+        assert len(messages) <= len(frames) + 10  # not one more per result
+        assert sum(m["stats"] is not None for m in playing) >= 0.9 * len(playing)
+        server.post("/api/pmu-test-streamer/playback/seek?client_id=107", json={"at": at(1)})
+        next_state(ws, lambda s: index(s) == 20 and s["player"]["paused"])
+        server.post("/api/pmu-test-streamer/playback/step?client_id=107", json={"n": 1})
+        # Paused, nothing holds the step's stats back for a next frame that will not come.
+        next_state(ws, lambda s: index(s) == 21 and s["stats"] and s["stats"]["timestamp"] == s["frame"]["timestamp"], limit=5)

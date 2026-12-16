@@ -601,6 +601,13 @@ The rules to keep:
   and its tests go in its own project and import the core and the models only;
   the app's `api.py` and its page stay under `app/`. A worker runs outside the
   server's `src/`, so a module that imports the web backend fails at start.
+- **A page whose message carries the frame sends one per frame.** A module's
+  result comes back a little after its frame, so `push_changes` alone sends the
+  whole state (a 732-column frame, for the remote history) once per frame and
+  once more per result. `push_changes(..., hold=)` makes a result wait up to one
+  frame interval for the next frame and go in its message (`frame_interval` in
+  `pmu_test_streamer/api.py`; paused, at once): the streamer's page gets a third
+  of the messages it did, and the bytes with them.
 - **Recordings are per client, live is shared.** A client's run is keyed by its
   client id; each live source has one always-on run keyed `live.<source>`, which
   client runs follow. A run publishes under its key plus a run id of its own

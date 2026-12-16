@@ -40,7 +40,7 @@ which every app over a core pipeline uses:
                           forwarded to the tray, its modules hosted here when the
                           transport is in-memory, and every run stopped on the way out
     connected_pipeline    a socket's handshake: its client's run, or a close code
-    push_changes          one state message on connect and one per change
+    push_changes          one state message on connect and one per change (or per frame, held)
     dispatch_command      a POST's command into its client's run: 404, 409 or an ack
     dispatch_live         a POST's command to an app's live source (``LIVE_RUNS``): 503, 409 or an ack
 """
@@ -323,18 +323,37 @@ async def connected_pipeline(ws: WebSocket, registry: PipelineRegistry) -> Async
         registry.release(client_id)
 
 
-async def push_changes(ws: WebSocket, run: PipelineRun, build: Callable[[], BaseModel]) -> None:
+async def push_changes(
+    ws: WebSocket, run: PipelineRun, build: Callable[[], BaseModel], *, hold: Callable[[], float] | None = None
+) -> None:
     """Send ``build()`` now and after every change of ``run``, until the client
     disconnects. A change is a wake-up and the message is built from current
-    state, so however much changed meanwhile, one message goes."""
+    state, so however much changed meanwhile, one message goes.
+
+    ``hold``: how long (seconds, asked at each change) a change that brings no new
+    frame, a module's result say, may wait for the next frame, which then carries it
+    in the same message. Results come back a little after their frame, so without it a
+    playing run sends a message per frame and another per result, each with the whole
+    frame in it. ``0`` (paused, say) sends at once."""
     with run.changes() as changes:
         try:
             await send_state(ws, build())
         except WebSocketDisconnect:
             return
+        loop = asyncio.get_running_loop()
 
         async def push() -> None:
+            sent = run.frame
             async for _ in changes:
+                if hold is not None and run.frame is sent:
+                    deadline = loop.time() + hold()
+                    while run.frame is sent and (left := deadline - loop.time()) > 0:
+                        try:
+                            async with asyncio.timeout(left):  # no task per wait, as wait_for makes
+                                await anext(changes)
+                        except TimeoutError:
+                            break
+                sent = run.frame
                 await send_state(ws, build())
 
         pusher = asyncio.create_task(push())

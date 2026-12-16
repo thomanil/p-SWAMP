@@ -101,6 +101,15 @@ def _about(result, frame: PmuFrame | None):
     return result if 0 <= behind <= 2 / frame.header.data_rate else None
 
 
+def frame_interval(run: PipelineRun) -> float:
+    """How long a result may wait for the next frame to carry it: one frame interval of
+    the stream as it plays; 0 when nothing plays, so that the result goes at once."""
+    status, frame = run.status(), run.frame
+    if not isinstance(frame, PmuFrame) or status.paused or status.ended:
+        return 0.0
+    return 1.0 / (frame.header.data_rate * (status.speed or 1.0))
+
+
 # --- commands ------------------------------------------------------------------------
 
 router = APIRouter()
@@ -204,4 +213,4 @@ async def summary(client_id: ClientId, body: SummaryBody) -> CommandAck:
 async def ws_endpoint(ws: WebSocket) -> None:
     async with connected_pipeline(ws, REGISTRY) as run:
         if run is not None:
-            await push_changes(ws, run, lambda: state_message(run))
+            await push_changes(ws, run, lambda: state_message(run), hold=lambda: frame_interval(run))
