@@ -13,7 +13,7 @@ from fastapi import APIRouter, FastAPI, WebSocket
 from pydantic import BaseModel, Field
 from shared import app_pipeline, connected_pipeline, push_changes, run_registry, serve_pipeline
 
-from pswamp_core.pipeline import PipelineRun
+from pswamp_core.pipeline import BaseRun
 from pswamp_models.common import AlarmEvent
 from pswamp_models.islanding_detection import IslandingDetectionResult
 from pswamp_models.player import PlayerStatus
@@ -38,7 +38,7 @@ class IslandingDetectionState(BaseModel):
     alarm: AlarmEvent | None = Field(description="The module's latest alarm event; null until the first.")
 
 
-def state_message(run: PipelineRun) -> IslandingDetectionState:
+def state_message(run: BaseRun) -> IslandingDetectionState:
     return IslandingDetectionState(
         player=run.status(),
         result=run.latest.get(IslandingDetectionResult),

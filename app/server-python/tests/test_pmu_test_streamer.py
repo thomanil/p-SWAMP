@@ -28,10 +28,12 @@ def index(state: dict) -> int | None:
     return round((shown - datetime.fromisoformat(state["player"]["coverage_start"])).total_seconds() * 20)
 
 
-@pytest.fixture
-def server(monkeypatch):
-    """The whole server app, in-memory transport, the module hosted in-process."""
+@pytest.fixture(params=["server", "workers"])
+def server(request, monkeypatch):
+    """The whole server app, in-memory transport, the module hosted in-process; each client's
+    run read by the server, or by a run host (in-process too) and relayed: every test runs both."""
     monkeypatch.delenv("PSWAMP_TRANSPORT", raising=False)
+    monkeypatch.setenv("PMU_TEST_STREAMER_RUNS", request.param)
     from fastapi.testclient import TestClient
 
     import server as server_module

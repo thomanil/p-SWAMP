@@ -33,7 +33,7 @@ from shared import (
     serve_pipeline,
 )
 
-from pswamp_core.pipeline import PipelineRun
+from pswamp_core.pipeline import BaseRun
 from pswamp_models.common import Command
 from pswamp_models.excursion import AutoPauseCommand, ExcursionResult
 from pswamp_models.frame_stats import FrameStatsResult
@@ -79,7 +79,7 @@ class PmuStreamState(BaseModel):
     summary: RangeSummaryResult | None = Field(description="The answer to this client's last range summary.")
 
 
-def state_message(run: PipelineRun) -> PmuStreamState:
+def state_message(run: BaseRun) -> PmuStreamState:
     status = run.status()
     frame = run.frame if isinstance(run.frame, PmuFrame) else None
     return PmuStreamState(
@@ -101,13 +101,16 @@ def _about(result, frame: PmuFrame | None):
     return result if 0 <= behind <= 2 / frame.header.data_rate else None
 
 
-def frame_interval(run: PipelineRun) -> float:
-    """How long a result may wait for the next frame to carry it: one frame interval of
-    the stream as it plays; 0 when nothing plays, so that the result goes at once."""
+def result_hold(run: BaseRun) -> float:
+    """How long a result may wait for the next frame to carry it: two frame intervals of
+    the stream as it plays; 0 when nothing plays, so that the result goes at once. The
+    next frame of a run read here comes one interval after the last, and the wait ends
+    there; one read in a run worker comes over the transport, a little later or earlier
+    each time, and one interval would often let the result go alone."""
     status, frame = run.status(), run.frame
     if not isinstance(frame, PmuFrame) or status.paused or status.ended:
         return 0.0
-    return 1.0 / (frame.header.data_rate * (status.speed or 1.0))
+    return 2.0 / (frame.header.data_rate * (status.speed or 1.0))
 
 
 # --- commands ------------------------------------------------------------------------
@@ -213,4 +216,4 @@ async def summary(client_id: ClientId, body: SummaryBody) -> CommandAck:
 async def ws_endpoint(ws: WebSocket) -> None:
     async with connected_pipeline(ws, REGISTRY) as run:
         if run is not None:
-            await push_changes(ws, run, lambda: state_message(run), hold=lambda: frame_interval(run))
+            await push_changes(ws, run, lambda: state_message(run), hold=lambda: result_hold(run))

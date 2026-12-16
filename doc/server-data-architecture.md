@@ -687,7 +687,7 @@ async def seek(client_id: ClientId, body: SeekBody) -> CommandAck:
 async def ws_endpoint(ws: WebSocket) -> None:
     async with connected_pipeline(ws, REGISTRY) as run:
         if run is not None:
-            await push_changes(ws, run, lambda: state_message(run), hold=lambda: frame_interval(run))
+            await push_changes(ws, run, lambda: state_message(run), hold=lambda: result_hold(run))
 ```
 
 *Why.* The shared pieces are in `shared.py`:
@@ -703,9 +703,10 @@ async def ws_endpoint(ws: WebSocket) -> None:
 - `push_changes`: one message on connect and one per change, coalesced. With
   `hold`, a change that brings no new frame (a module's result, which comes back
   a little after its frame) waits up to that long for the next frame and goes in
-  its message; paused, it goes at once. The streamer holds for one frame interval
-  (`frame_interval`), so its page gets one message per frame rather than one per
-  frame and one per result, each with the whole frame in it.
+  its message; paused, it goes at once. The streamer holds for two frame intervals
+  (`result_hold`; a run read in a run worker sends its frames over the transport,
+  a little early or late each time), so its page gets one message per frame rather
+  than one per frame and one per result, each with the whole frame in it.
 - `dispatch_command`: 404 without a run, 409 when the router refuses, else a
   `CommandAck` meaning *accepted*: the command is queued for its receiver. The
   ack carries the command's `request_id`, as does whatever answers or refuses

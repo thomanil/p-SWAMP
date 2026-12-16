@@ -311,11 +311,13 @@ class RemoteRun(BaseRun):
                 self._fail(message.reason)
                 self._ready.set()
                 continue
-            current = self._note_stream(key)
-            if not current:
-                continue  # from before the stream started over: a newer status came first
+            # Statuses come in order among themselves, so each is the newest; frames come on a
+            # topic of their own, and one of a new stream may come first. Then the status
+            # still says what the player does, but its cursor is from before the stream
+            # started over.
+            if self._note_stream(key):
+                self._move_cursor(message.cursor)
             self._status = message
-            self._move_cursor(message.cursor)
             self._follow(message)
             self._remember(message)
             self._ready.set()
