@@ -158,8 +158,8 @@ under "The server data architecture"):
   `modules/`, each a `SourceModule`, which is a `Module` subclass (a history
   that mixes in `Playable` can be replayed paced and sought). They have no
   inputs and produce `PmuFrame`, and are found by their entry point like any
-  module. What sets them apart is where they run: in their run's process,
-  never in a `ModuleHost` (ADR-006). **One source has an input: `recorder`**
+  module. What sets them apart is where they run: in their run's process (the
+  server, or a run worker: ADR-021), never in a `ModuleHost` (ADR-006). **One source has an input: `recorder`**
   (ADR-018). A history source may declare `inputs` and a `FEED` setting naming
   a live source; that live source's shared run feeds it each frame it publishes
   (`PipelineRun._tapes`), and no client's run does.
@@ -347,6 +347,18 @@ Key invariants to preserve:
   `GraphWatch` thread is no exception: it only asks the store and moves an integer
   on, which a module compares before its next call; it touches no loop and no
   repository.)
+- **The garbage collector stops the loop too, so the server's heap is frozen.**
+  The grid that the CIM graph's writer and readers hold is about a million
+  objects tracked by the collector (Nordic44), and every full collection walked
+  them all: about 200 ms with the loop stopped, every few seconds, so every
+  socket stalled and `/healthz` answered late. `pswamp_web/heap.py` (a
+  `SERVICES` entry) does `unfreeze`, collect, `freeze` at 30 s and then doubling
+  up to `PSWAMP_GC_FREEZE_PERIOD` (600 s; `0` turns it off), so a full collection
+  walks only what came since. A frozen object that becomes garbage in a cycle
+  is reclaimed at the next refreeze, so nothing is kept longer than a period.
+  Before changing it, measure with `uv run pswamp test load`: its stalls and its
+  `/healthz` p99 are what this moved (8 clients: 38 stalls → 0 when frozen by
+  hand, p99 127 → 15 ms).
 - **All of a browser's sockets share one client id.** It is generated once per
   browser profile and persisted in `localStorage` (`src/lib/clientId.ts`), *not*
   rolled per hook, so a page whose several sockets read one per-client run (the
@@ -363,7 +375,10 @@ Key invariants to preserve:
   and keep a second alarm list. `k8s/base/p-swamp.yaml` sets `strategy: Recreate`, so that the
   old pod is gone before the new one serves. The same holds for each module
   worker: topics have one partition and workers no consumer group, so a second
-  replica of a worker would answer every frame twice.
+  replica of a worker would answer every frame twice. **Run workers are the
+  exception** (ADR-021): the server addresses each client's run to one of them
+  by name, so they scale by their replicas (`p-swamp-run-worker`, two), and
+  that is how the streamer gets past what one server process can read.
 - **Commands go up over REST, state comes down over the socket.** Every operation
   a user can trigger is a `POST` under `/api/<app>/`, with a pydantic body and its
   own `operation_id`; the socket carries only what the server decides to push.
@@ -562,8 +577,9 @@ The rules to keep:
   transport. A run holds its sources in a `SourceSet` (named instances, one
   active) and an **`ActiveSource` router** that receives `SwitchSourceCommand`
   and routes the playback commands to the active source (refusing them, with the
-  same 409, for a live one). A run's sources are read **in the server, which
-  builds every run**, by its router — not as worker-hosted modules on the
+  same 409, for a live one). A run's sources are read **by its router, in the
+  process that runs the run** — the server, or a run worker the server gave the
+  whole run to (ADR-021) — not as worker-hosted modules on the
   transport of their own: that would put every frame on a second hop and a
   second pacing layer for no gain (ADR-005, ADR-006). A module that
   `reads_sources` reads a `SourceSet` of its own wherever it is hosted. `Pipeline` refuses a source listed
@@ -592,15 +608,40 @@ The rules to keep:
   `uv run pswamp new module <slug> <label> --source [--playable]`.
   `<APP>_MAX_RUNS` (default 8, `run_registry` in `shared.py`) caps the app's
   runs; compose passes `PMU_TEST_STREAMER_MAX_RUNS` through from the shell.
+  `<APP>_RUNS` (`server`, the default, or `workers`; `runs_where`) says where
+  its client runs are read (next rule).
   `<APP>_EXTRA_MODULES` (`name,...`) **adds** installed analysis modules to the
   file's list (never a source, never a name already there). It exists so that a
   module developed outside the repo can be tried in the stack
   (`pswamp dev server --extra-modules`); don't use it to configure a module of
   this repo, which belongs in the file.
+- **A client's run may be read in a run worker** (ADR-021,
+  `core/src/pswamp_core/run_workers.py`). With `<APP>_RUNS=workers`, the
+  registry builds a `RemoteRun` per client: a relay, which is what a page reads
+  (`BaseRun`: `latest`, `frame`, `changes()`, `status()`, `dispatch`), over the
+  frames, `PlayerStatus` and results a hosted `PipelineRun` publishes under the
+  client's key in a run worker (`PSWAMP_WORKER_RUNS=<app>.toml`, `RunHost`).
+  The protocol is four messages in `pswamp_models.common`: `RunOpen` (the
+  first, then a lease every 2 s; a run not leased for 10 s stops), `RunClose`,
+  `RunGone` and `RunHostAlive`. **The server still makes every run id**, and a
+  refused player command is still a synchronous 409 (`player_refusal`, from
+  the mirrored status, in the router's words). A run worker that goes away
+  leaves its runs `failed`; a reload builds a new one. Live runs never move:
+  they stay in the server. With the in-memory transport the server runs a
+  `RunHost` itself, which is how the streamer's tests run both ways.
+  Compose and k8s read the streamer's runs in two run workers.
 - **A module lives in `modules/<name>/`, its web API in the server.** The module
   and its tests go in its own project and import the core and the models only;
   the app's `api.py` and its page stay under `app/`. A worker runs outside the
   server's `src/`, so a module that imports the web backend fails at start.
+- **A page whose message carries the frame sends one per frame.** A module's
+  result comes back a little after its frame, so `push_changes` alone sends the
+  whole state (a 732-column frame, for the remote history) once per frame and
+  once more per result. `push_changes(..., hold=)` makes a result wait up to two
+  frame intervals for the next frame and go in its message (`result_hold` in
+  `pmu_test_streamer/api.py`; paused, at once; two, because a run read in a run
+  worker sends its frames over the transport, with its jitter): the streamer's page
+  gets a third of the messages it did, and the bytes with them.
 - **Recordings are per client, live is shared.** A client's run is keyed by its
   client id; each live source has one always-on run keyed `live.<source>`, which
   client runs follow. A run publishes under its key plus a run id of its own
@@ -682,7 +723,10 @@ The rules to keep:
   from the `SCADA` source in `urn:pswamp:measurements` (`Writer.write_scan` →
   `Store.put_measurements`): replaced whole, one update, counted by `<urn:pswamp:measurements>
   <urn:pswamp:scan>` in `urn:pswamp:meta`, and **never moving the version stamp**, so no reader
-  re-reads SSH and SV for a measurement. A reset empties it. Don't stamp it.
+  re-reads SSH and SV for a measurement. A reset empties it. Don't stamp it. `write_scan`
+  writes the update's N-Triples text itself, what does not change between scans written out
+  once: don't go back to building an rdflib `Graph` per scan, which held the interpreter for
+  ~60 ms every 2 s under load and stalled every page whose run a run worker reads.
 - **A change is signalled by a version stamp, never by a timer.** The writer's backend
   (`Store.writer_backend()`) appends a bump of `<urn:pswamp:cim> <urn:pswamp:version>` (graph
   `urn:pswamp:meta`) to the same SPARQL update as every edit, so no reader sees the one
@@ -1598,8 +1642,8 @@ keeps playing until it is evicted (five minutes), and would load the next level.
 A warm-up comes first, judged on nothing (`--warmup`, 15 s; 0: none): it waits
 until the CIM graph is loaded and the live grid is streaming, which the server
 does in the background after `/healthz` answers, then plays one client, so the
-server's start-up stays out of the first level. It runs on Nordic44 unless
-`PSWAMP_CIM_PATH` says otherwise, so the live grid's cost is measured.
+server's start-up stays out of the first level. It runs on Nordic44, in CI too
+(no `PSWAMP_CIM_PATH`, unlike the other jobs), so the live grid's cost is measured.
 
 Note the api-contract check is the one step that needs the **full server
 environment** rather than just the pinned linter, because it imports the FastAPI
@@ -1831,11 +1875,14 @@ mind when editing that command (`tools/src/pswamp_tools/commands/deploy.py`):
 
 - **`quality-checks.yml`** runs on every pull request (and from the Actions tab):
   four independent merge gates, `dependency-review`, `static-errorcheck`,
-  `unit-tests` and `e2e-smoke-test`, and two more jobs: `playwright-e2e`, which
+  `unit-tests` and `e2e-smoke-test`, and three more jobs: `playwright-e2e`, which
   runs once the last two pass (the Playwright specs against the compose stack:
-  the server, Kafka and both workers), and **`windows-checks`**, which runs
+  the server, Kafka and both workers), **`windows-checks`**, which runs
   `uv run pswamp check` and `uv run pswamp test server` on `windows-latest`, so
-  that the CLI's Windows promise is enforced rather than hoped for. Neither is
+  that the CLI's Windows promise is enforced rather than hoped for, and
+  **`load-test`**, which runs `uv run pswamp test load --clients 1` on the
+  compose stack, starting at once beside the others (a runner of its own, so
+  it does not load theirs). None is
   yet a required check. Every job drives the repo through the `pswamp` CLI. The
   workflow publishes nothing. `dependency-review` checks only dependency changes
   between the pull request's base and head, using

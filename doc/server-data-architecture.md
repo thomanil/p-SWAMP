@@ -176,6 +176,19 @@ So a heavy module gets a process, with CPU and memory limits of its own,
 without touching its code or its page. "A module in a worker of its own",
 under Deployment, shows the change in compose and in k8s.
 
+**A client's run can be read in a worker too.** With `<APP>_RUNS=workers` on the
+server, each client's run (its sources, its player, its pacing) is read by a
+**run worker**, and the server relays it to the client's page and passes its
+commands on (ADR-021; "Run workers" below). A run worker is the same command:
+
+```
+PSWAMP_WORKER_RUNS=pmu-test-streamer.toml        # pipeline files whose client runs to read
+```
+
+Compose and k8s read the streamer's runs that way, in two run workers; unset, the
+server reads them itself, as it does with the in-memory transport unless told
+otherwise. The shared live runs stay in the server either way.
+
 **The code is layered so a worker needs no web backend:**
 
 ```
@@ -456,8 +469,8 @@ streamer's are `frame-stats/`, `excursion/` and `range-summary/`.
 ### Sources
 *What.* A source is a module too (`SourceModule`, a `Module` subclass with no
 inputs, in a project under `modules/`, found by its entry point like any
-module). Unlike other modules it runs in its run's process, read by the run's
-router, never in a `ModuleHost` (ADR-006). It reads nothing and
+module). Unlike other modules it runs in its run's process (the server, or a run
+worker: ADR-021), read by the run's router, never in a `ModuleHost` (ADR-006). It reads nothing and
 produces `PmuFrame`s. It is a `history` (it holds a range, reports it as
 `coverage`, and yields any part of it) or a `live` feed (it yields records as
 they arrive). The author writes one of `read` (plain code, for a script too) or
@@ -488,8 +501,8 @@ chunk = await sources.consume(start=t0, end=t1)   # exactly [t0, t1)
 **Sources run in-process, not as hosted modules.** A source has no inputs and
 produces frames, which makes it look like a module with `inputs = ()` that a
 worker could host on the transport like any other. It is not run that way: the
-run's router reads the active source directly, in the server, which builds every
-run. (A module that `reads_sources`, the range summary, reads a `SourceSet` of
+run's router reads the active source directly, in the process that runs the run:
+the server, or a run worker that the server gave the run to (ADR-021). (A module that `reads_sources`, the range summary, reads a `SourceSet` of
 its own wherever it is hosted.) A source's frames are paced for a person
 watching, per client, and switched and sought on command; as a transport-hosted
 module that would put every frame on a second hop, give a second pacing layer a
@@ -634,6 +647,49 @@ refuses when every run is watched.
 `core/src/pswamp_core/pipeline_config.py` (`Pipeline.load`: the pipeline file, its schema,
 modules by entry point, the producer check); `pipelines/pmu-test-streamer.toml`.
 
+### Run workers
+*What.* A client's run read in a process of its own, a **run worker**, while the
+server keeps the client's sockets and commands (ADR-021). A page reads a
+`BaseRun`, which is what a run is to its viewers: `latest`, `frame`, `changes()`,
+`status()` and `dispatch`. A `PipelineRun` is one read here; a `RemoteRun` relays
+one that a run worker reads, from what it publishes under its key.
+
+```
+server: RemoteRun (one per client)                run worker: RunHost
+start   ── RunOpen(host) ────────────────────────▶ PipelineRun(key, run_id=…, hosted=True)
+        ◀── PlayerStatus, frames ─────────────────  under key#run id.stream
+every 2 s ── RunOpen(lease=True) ────────────────▶ a run not leased for 10 s is stopped
+dispatch ── the command, under the key ──────────▶ the run's router, or a module, as ever
+stop    ── RunClose ─────────────────────────────▶ stopped; it says PipelineClosed
+        ◀── RunHostAlive(host, runs), every 2 s; RunGone when it does not hold the run
+```
+
+- **The run is the same.** A hosted `PipelineRun` reads its sources, paces them
+  and answers the playback commands, one clock, as in the server; it puts every
+  frame and every `PlayerStatus` on the transport, where its viewers are.
+- **The relay is what the page reads.** Its status is the run's last
+  `PlayerStatus` with the cursor at the newest frame. A player command it
+  refuses at once from that status (`player_refusal`, the same checks and words
+  as the router's): the POST's 409, as before. It follows a live source's shared
+  run itself, takes the modules' results, and resends the sticky settings.
+- **The server still makes the run ids**, and they travel in `RunOpen`'s key, so
+  a key's run ids still increase across processes.
+- **A new run goes to the run host running the fewest** among those heard from
+  in the last 10 s (`RunHosts`). A host that falls silent, or says `RunGone`,
+  leaves its runs `failed`: the page's status and tray say so, and a reload
+  builds a new run (`PipelineRegistry.acquire`). A run's place in its recording
+  is lost with its worker, as with the server.
+- **With the in-memory transport** and `<APP>_RUNS=workers`, the server runs a
+  run host itself, so the tests run the whole protocol in one process.
+
+*Why.* The server's one event loop was the limit: most of what a playing client
+cost it was the run (reading and decoding the history, building each frame).
+A relay costs it only the frame's decode and the push, and run workers scale by
+their replicas.
+
+*Where.* `core/src/pswamp_core/run_workers.py`, `pipeline.py` (`BaseRun`);
+`app/server-python/src/shared.py` (`runs_where`, `run_registry`, `serve_pipeline`).
+
 ### Commands
 *What.* A command's class is its address. Exactly one part of a pipeline
 declares that it handles it: the router (for the player commands), or one module. The command travels on
@@ -687,7 +743,7 @@ async def seek(client_id: ClientId, body: SeekBody) -> CommandAck:
 async def ws_endpoint(ws: WebSocket) -> None:
     async with connected_pipeline(ws, REGISTRY) as run:
         if run is not None:
-            await push_changes(ws, run, lambda: state_message(run))
+            await push_changes(ws, run, lambda: state_message(run), hold=lambda: result_hold(run))
 ```
 
 *Why.* The shared pieces are in `shared.py`:
@@ -700,7 +756,13 @@ async def ws_endpoint(ws: WebSocket) -> None:
 - `connected_pipeline`: the socket's handshake, with close codes 1008 (no
   client id), 1013 (at capacity) and 1011 (the run failed to start). Each is
   sent after accepting the socket, so the browser sees the code.
-- `push_changes`: one message on connect and one per change, coalesced.
+- `push_changes`: one message on connect and one per change, coalesced. With
+  `hold`, a change that brings no new frame (a module's result, which comes back
+  a little after its frame) waits up to that long for the next frame and goes in
+  its message; paused, it goes at once. The streamer holds for two frame intervals
+  (`result_hold`; a run read in a run worker sends its frames over the transport,
+  a little early or late each time), so its page gets one message per frame rather
+  than one per frame and one per result, each with the whole frame in it.
 - `dispatch_command`: 404 without a run, 409 when the router refuses, else a
   `CommandAck` meaning *accepted*: the command is queued for its receiver. The
   ack carries the command's `request_id`, as does whatever answers or refuses
@@ -792,8 +854,9 @@ like anyone else (the range summary).
 
 | Role | Command | Configured by |
 |---|---|---|
-| server | the image's default (`python server.py`) | `PSWAMP_TRANSPORT`, `<APP>_SOURCES` and their `{NAME}_*` blocks, `<APP>_MAX_RUNS` |
+| server | the image's default (`python server.py`) | `PSWAMP_TRANSPORT`, `<APP>_SOURCES` and their `{NAME}_*` blocks, `<APP>_MAX_RUNS`, `<APP>_RUNS` |
 | worker | `python -m pswamp_core.worker`, run from `pipelines/` | the same transport, `PSWAMP_WORKER_PIPELINES`, `PSWAMP_WORKER_MODULES`; a module that reads the sources also needs `<APP>_SOURCES` |
+| run worker | the same | the same transport, `PSWAMP_WORKER_RUNS`, `<APP>_SOURCES` and their settings; the server has `<APP>_RUNS=workers` |
 | remote data stub | `python -m remote_data_stub` | `REMOTE_DATA_STUB_SOURCE` (and `modules/remote-history/examples` on `PYTHONPATH`) |
 | broker | `apache/kafka` | one KRaft node, topic auto-creation off, 10 s retention checks |
 
@@ -806,11 +869,11 @@ Kafka is the only broker transport in the repo today.
 
 - **Bare `docker run`** (CI's e2e): no transport set, so it is in-memory. The
   server hosts every module; the sources are sample and live.
-- **Compose** (`docker-compose.yml`): `server`, `module-worker`
-  (frame-stats, excursion), `batch-worker` (range-summary, one CPU),
-  `remote-data-stub`, `kafka`.
+- **Compose** (`docker-compose.yml`): `server`, `run-worker` (the streamer's
+  client runs, two replicas), `module-worker` (frame-stats, excursion),
+  `batch-worker` (range-summary, one CPU), `remote-data-stub`, `kafka`.
 - **Minikube** (`k8s/overlays/minikube` over `k8s/base`, via
-  `uv run pswamp deploy minikube`): the same five, and the
+  `uv run pswamp deploy minikube`): the same, and the
   live feed reads a file from a ConfigMap.
 
 **A cloud cluster** has an overlay of its own over `k8s/base` (kustomize; see
@@ -970,9 +1033,10 @@ sources.
 
 - **The grid monitor on the core.** It still runs its own thread-based
   `Hub`/`Bus` in `pswamp_web/`, beside this architecture.
-- **More than one replica** of the server or a worker. Topics have one
-  partition and workers no consumer group, so a second worker replica would
-  answer every frame twice.
+- **More than one replica** of the server or a module worker. Topics have one
+  partition and workers no consumer group, so a second module worker replica
+  would answer every frame twice. (Run workers do scale out: the server
+  addresses each run to one of them by name, ADR-021.)
 - **A NATS transport**: a `Transport` subclass passing
   `core/tests/transport_suite.py`.
 - **A worker image of its own.** A worker imports only `pswamp-core`,

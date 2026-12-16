@@ -426,7 +426,8 @@ From there the two families of app part ways.
 `pmu_test_streamer/` is the same seam over the server data architecture
 (`doc/server-data-architecture.md`): its state is a pipeline run per client, its
 commands go to that run's player or modules through `shared.dispatch_command`, and
-`shared.push_changes` sends a state message after every change in the run. Copy it
+`shared.push_changes` sends a state message after every change in the run (at most
+one per frame while it plays, with `hold`). Copy it
 (or run `pswamp new module`) when an app's data comes from PMU
 sources and modules.
 

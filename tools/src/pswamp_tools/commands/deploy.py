@@ -30,7 +30,7 @@ OVERLAY = "k8s/overlays/minikube"
 # Must stay in sync with the Service's nodePort in k8s/overlays/minikube.
 NODE_PORT = 30080
 # Rebuilt here and so restarted; Kafka is not, and a restart would empty its topics.
-BUILT = ("p-swamp-remote-data-stub", "p-swamp-module-worker", "p-swamp-batch-worker", "p-swamp")
+BUILT = ("p-swamp-remote-data-stub", "p-swamp-module-worker", "p-swamp-batch-worker", "p-swamp-run-worker", "p-swamp")
 HEALTHZ_LINE = "GET /healthz HTTP/1.1"
 # A routable NodePort answers on the first try (rollout status already waited for
 # the readiness probe, which IS /healthz); the budget only detects the no-route

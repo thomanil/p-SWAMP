@@ -40,7 +40,7 @@ which every app over a core pipeline uses:
                           forwarded to the tray, its modules hosted here when the
                           transport is in-memory, and every run stopped on the way out
     connected_pipeline    a socket's handshake: its client's run, or a close code
-    push_changes          one state message on connect and one per change
+    push_changes          one state message on connect and one per change (or per frame, held)
     dispatch_command      a POST's command into its client's run: 404, 409 or an ack
     dispatch_live         a POST's command to an app's live source (``LIVE_RUNS``): 503, 409 or an ack
 """
@@ -58,7 +58,8 @@ from pydantic import BaseModel
 
 from pswamp_core.command_routing import CommandRefused, NoReceiver
 from pswamp_core.host import serve_hosts
-from pswamp_core.pipeline import CapacityError, Pipeline, PipelineRegistry, PipelineRun, start_live_runs
+from pswamp_core.pipeline import BaseRun, CapacityError, Pipeline, PipelineRegistry, PipelineRun, start_live_runs
+from pswamp_core.run_workers import RemoteRun, RunHost, RunHosts, serve_run_hosts
 from pswamp_core.settings import env_key
 from pswamp_core.subscription import Overflow
 from pswamp_core.transport import Transport, transport_from_env
@@ -218,16 +219,44 @@ def max_runs(app: str) -> int:
     return int(value)
 
 
-def run_registry(pipeline: Pipeline, **options) -> PipelineRegistry[PipelineRun]:
-    """An app's runs, one per client, over the process's transport. What a
+#: Where an app's client runs are read: ``server``, in this process, or ``workers``, in run
+#: workers (``pswamp_core.run_workers``) whose runs this process relays.
+RUNS_WHERE = ("server", "workers")
+
+
+def runs_where(app: str) -> str:
+    """Where the app's client runs are read: ``<APP>_RUNS`` (``PMU_TEST_STREAMER_RUNS``), else
+    ``server``. Raises ``ValueError`` for anything but ``RUNS_WHERE``, at import of the app's
+    package and at its start, so the server does not start."""
+    variable = env_key(app, "RUNS")
+    value = os.environ.get(variable, "").strip().lower() or "server"
+    if value not in RUNS_WHERE:
+        raise ValueError(f"{variable} must be one of {', '.join(RUNS_WHERE)}, not {value!r}")
+    return value
+
+
+#: The run hosts each app whose runs are in workers hears from, while it is served
+#: (``serve_pipeline``): what its registry builds relays over.
+_RUN_HOSTS: dict[str, RunHosts] = {}
+
+
+def run_registry(pipeline: Pipeline, **options) -> PipelineRegistry[BaseRun]:
+    """An app's runs, one per client, over the process's transport: read here, or, with
+    ``<APP>_RUNS=workers`` (``runs_where``), in run workers and relayed here. What a
     run cannot put on the transport (a command not delivered in time) goes to
     the client's tray directly. ``options`` go to ``PipelineRegistry``; the
     cap is ``<APP>_MAX_RUNS`` (``max_runs``) unless they give ``max_runs``."""
     if "max_runs" not in options:
         options["max_runs"] = max_runs(pipeline.app)
-    registry: PipelineRegistry[PipelineRun] = PipelineRegistry(
-        lambda client_id: PipelineRun(client_id, pipeline, transport(), on_error=report), **options
-    )
+    runs_where(pipeline.app)  # a bad value stops the server at import
+
+    def build(client_id: str) -> BaseRun:
+        hosts = _RUN_HOSTS.get(pipeline.app)
+        if hosts is not None:
+            return RemoteRun(client_id, pipeline, transport(), hosts, on_error=report)
+        return PipelineRun(client_id, pipeline, transport(), on_error=report)
+
+    registry: PipelineRegistry[BaseRun] = PipelineRegistry(build, **options)
     report = _to_trays(pipeline.app, registry)
     return registry
 
@@ -253,12 +282,22 @@ async def serve_pipeline(pipeline: Pipeline, registry: PipelineRegistry) -> Asyn
     """An app's lifespan. With the in-memory transport, its modules are hosted
     in this process. Each live source gets its shared run, running until
     shutdown. Its error topic is forwarded to the tray of each client whose run
-    an error came from. On the way out every run stops (each says
-    ``PipelineClosed``)."""
+    an error came from. With ``<APP>_RUNS=workers`` its client runs are read by
+    run workers, which this process hears from (``RunHosts``); with the
+    in-memory transport, by a run host in this process. On the way out every
+    run stops (each says ``PipelineClosed``)."""
     link = transport()
-    tasks = [asyncio.create_task(_forward_errors(link, pipeline.app, registry), name=f"{pipeline.app}.errors")]
+    app = pipeline.app
+    tasks = [asyncio.create_task(_forward_errors(link, app, registry), name=f"{app}.errors")]
     if link.in_process:
-        tasks.append(asyncio.create_task(serve_hosts(pipeline.hosts(link)), name=f"{pipeline.app}.hosts"))
+        tasks.append(asyncio.create_task(serve_hosts(pipeline.hosts(link)), name=f"{app}.hosts"))
+    if runs_where(app) == "workers":
+        _RUN_HOSTS[app] = hosts = RunHosts(app, link)
+        tasks.append(asyncio.create_task(hosts.serve(), name=f"{app}.run-hosts"))
+        if link.in_process:
+            tasks.append(asyncio.create_task(serve_run_hosts([RunHost(pipeline, link)]), name=f"{app}.runs"))
+        logger.info("%s: client runs are read by run workers", app)
+    if link.in_process:
         await asyncio.sleep(0)  # the hosts subscribe before the live runs publish
     for task in tasks:
         task.add_done_callback(_log_a_failure)
@@ -269,6 +308,7 @@ async def serve_pipeline(pipeline: Pipeline, registry: PipelineRegistry) -> Asyn
         yield
     finally:
         await registry.stop_all()
+        _RUN_HOSTS.pop(app, None)
         for run in live_runs:
             LIVE_RUNS.pop((pipeline.app, run.sources.source), None)
             await run.stop("shutdown")
@@ -292,7 +332,7 @@ async def _forward_errors(link: Transport, app: str, registry: PipelineRegistry)
 
 
 @contextlib.asynccontextmanager
-async def connected_pipeline(ws: WebSocket, registry: PipelineRegistry) -> AsyncIterator[PipelineRun | None]:
+async def connected_pipeline(ws: WebSocket, registry: PipelineRegistry) -> AsyncIterator[BaseRun | None]:
     """Accept a socket and hold its client's run while it lives; ``None`` when refused.
 
     Every refusal is accepted first, since a close code only reaches the browser
@@ -323,18 +363,37 @@ async def connected_pipeline(ws: WebSocket, registry: PipelineRegistry) -> Async
         registry.release(client_id)
 
 
-async def push_changes(ws: WebSocket, run: PipelineRun, build: Callable[[], BaseModel]) -> None:
+async def push_changes(
+    ws: WebSocket, run: BaseRun, build: Callable[[], BaseModel], *, hold: Callable[[], float] | None = None
+) -> None:
     """Send ``build()`` now and after every change of ``run``, until the client
     disconnects. A change is a wake-up and the message is built from current
-    state, so however much changed meanwhile, one message goes."""
+    state, so however much changed meanwhile, one message goes.
+
+    ``hold``: how long (seconds, asked at each change) a change that brings no new
+    frame, a module's result say, may wait for the next frame, which then carries it
+    in the same message. Results come back a little after their frame, so without it a
+    playing run sends a message per frame and another per result, each with the whole
+    frame in it. ``0`` (paused, say) sends at once."""
     with run.changes() as changes:
         try:
             await send_state(ws, build())
         except WebSocketDisconnect:
             return
+        loop = asyncio.get_running_loop()
 
         async def push() -> None:
+            sent = run.frame
             async for _ in changes:
+                if hold is not None and run.frame is sent:
+                    deadline = loop.time() + hold()
+                    while run.frame is sent and (left := deadline - loop.time()) > 0:
+                        try:
+                            async with asyncio.timeout(left):  # no task per wait, as wait_for makes
+                                await anext(changes)
+                        except TimeoutError:
+                            break
+                sent = run.frame
                 await send_state(ws, build())
 
         pusher = asyncio.create_task(push())

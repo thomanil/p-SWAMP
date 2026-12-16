@@ -30,7 +30,7 @@ from pswamp_core.cim import CimSettings, Store, open_store
 from pswamp_core.cim.grid import NAMESPACE_ALIASES, model_graph
 from pswamp_models.cim import CimEdits
 from pswamp_models.scada import ScadaScan
-from rdflib import Graph, Literal, Namespace, URIRef
+from rdflib import Literal, Namespace, URIRef
 from rdflib.namespace import RDF
 
 from .model import CimLayout, LayoutBranch, LayoutBreaker, LayoutGenerator, LayoutLoad, LayoutNode, LayoutSubstation, Point
@@ -44,6 +44,34 @@ ALLOWED: dict[str, frozenset[str]] = {"rtsim": frozenset({"Switch.open", "ACDCTe
 CIM = Namespace(CIM100)
 #: Where the mRID of a measurement's latest value is derived from: the same object at every scan.
 _VALUES = uuid.UUID("0b9a1c55-3f0e-4c1d-9d0a-7363616461a0")
+
+
+@dataclass(frozen=True)
+class _Latest:
+    """How the latest value of one SCADA measurement is written (``Writer.write_scan``), as N-Triples:
+    what is the same at every scan, once, and what its value and its time are said with."""
+
+    kind: str  # Analog or Discrete
+    fixed: str  # the value's type, mRID, measurement and source: whole triples
+    value: str  # subject and predicate of its value
+    stamp: str  # subject and predicate of its time
+
+
+def _latest(mrid: str, measurement: URIRef, kind: str, source: URIRef) -> _Latest:
+    value_id = str(uuid.uuid5(_VALUES, mrid))
+    subject = URIRef(f"urn:uuid:{value_id}").n3()
+    fixed = (
+        (RDF.type, CIM[f"{kind}Value"]),
+        (CIM["IdentifiedObject.mRID"], Literal(value_id)),
+        (CIM[f"{kind}Value.{kind}"], measurement),
+        (CIM["MeasurementValue.MeasurementValueSource"], source),
+    )
+    return _Latest(
+        kind=kind,
+        fixed="\n".join(f"{subject} {p.n3()} {o.n3()} ." for p, o in fixed),
+        value=f"{subject} {CIM[f'{kind}Value.value'].n3()}",
+        stamp=f"{subject} {CIM['MeasurementValue.timeStamp'].n3()}",
+    )
 
 
 @dataclass(frozen=True)
@@ -137,9 +165,8 @@ class Writer:
         #: The tables the state is read from, kept: refreshed from the repository's own cache, which its
         #: edits keep right, they cost no query after the first read.
         self.tables = Tables(self.repo)
-        #: The grid's SCADA measurements and their source, once read (``_scada``).
-        self._measured: dict[str, tuple[URIRef, str]] | None = None
-        self._source: URIRef | None = None
+        #: The grid's SCADA measurements, by mRID, once read (``_scada``).
+        self._measured: dict[str, _Latest] | None = None
 
     def state(self) -> GridState:
         self.tables.refresh()
@@ -182,31 +209,30 @@ class Writer:
         latest values (``urn:pswamp:measurements``), which it replaces whole, in one update. The version
         stamp does not move, so no reader of the grid reads it again for a measurement. A value for a
         measurement that is not one of the grid's SCADA ones is left out. How many were written and left
-        out."""
-        measured, source = self._scada()
-        graph, left_out = Graph(), 0
-        at = Literal(scan.timestamp) if scan.timestamp is not None else None
+        out.
+
+        It writes the update's text itself, all but each value and the time written out once
+        (``_scada``): built as an rdflib graph, a scan of Nordic44 (some 4000 triples, every 2 s) held
+        the interpreter for ~60 ms under load, and the server's event loop waited for it."""
+        measured = self._scada()
+        at = Literal(scan.timestamp).n3() if scan.timestamp is not None else None
+        lines: list[str] = []
+        left_out = 0
         for kind, readings in (("Analog", scan.analogs), ("Discrete", scan.discretes)):
             for reading in readings:
-                found = measured.get(reading.mRID)
-                if found is None or found[1] != kind or source is None:
+                latest = measured.get(reading.mRID)
+                if latest is None or latest.kind != kind:
                     left_out += 1
                     continue
-                mrid = str(uuid.uuid5(_VALUES, reading.mRID))
-                value = URIRef(f"urn:uuid:{mrid}")
-                graph.add((value, RDF.type, CIM[f"{kind}Value"]))
-                graph.add((value, CIM["IdentifiedObject.mRID"], Literal(mrid)))
-                graph.add((value, CIM[f"{kind}Value.{kind}"], found[0]))
-                graph.add((value, CIM[f"{kind}Value.value"], Literal(reading.value)))
-                graph.add((value, CIM["MeasurementValue.MeasurementValueSource"], source))
+                lines += (latest.fixed, f"{latest.value} {Literal(reading.value).n3()} .")
                 if at is not None:
-                    graph.add((value, CIM["MeasurementValue.timeStamp"], at))
-        self.store.put_measurements(graph)
+                    lines.append(f"{latest.stamp} {at} .")
+        self.store.put_measurements("\n".join(lines))
         return len(scan.analogs) + len(scan.discretes) - left_out, left_out
 
-    def _scada(self) -> tuple[dict[str, tuple[URIRef, str]], URIRef | None]:
-        """The grid's SCADA measurements, mRID to (IRI, ``Analog`` or ``Discrete``), and the SCADA source:
-        read once, from the Operation profile, which nothing edits."""
+    def _scada(self) -> dict[str, _Latest]:
+        """The grid's SCADA measurements, by mRID, each with how its latest value is written: read once,
+        from the Operation profile, which nothing edits."""
         if self._measured is None:
             op = model_graph("OP")
             found = self.store.backend.execute(
@@ -217,9 +243,12 @@ class Writer:
                 f"{{ ?value <{CIM}DiscreteValue.Discrete> ?m . BIND(\"Discrete\" AS ?kind) }} "
                 f"?m <{CIM}IdentifiedObject.mRID> ?id }} }}"
             )["results"]["bindings"]
-            self._measured = {row["id"]["value"]: (URIRef(row["m"]["value"]), row["kind"]["value"]) for row in found}
-            self._source = URIRef(found[0]["source"]["value"]) if found else None
-        return self._measured, self._source
+            source = URIRef(found[0]["source"]["value"]) if found else None
+            self._measured = {
+                row["id"]["value"]: _latest(row["id"]["value"], URIRef(row["m"]["value"]), row["kind"]["value"], source)
+                for row in found
+            }
+        return self._measured
 
 
 def _text(value) -> str:

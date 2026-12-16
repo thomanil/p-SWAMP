@@ -86,6 +86,10 @@ spec:
               value: $(PSWAMP_KAFKA_HOST):9092
             - name: PMU_TEST_STREAMER_SOURCES
               value: sample:sample-replay,live:live-synthetic,remote:remote-history
+            # The streamer's client runs are read by p-swamp-run-worker, and relayed here
+            # (ADR-021). Overlays: "server" reads them in this pod, as before run workers.
+            - name: PMU_TEST_STREAMER_RUNS
+              value: workers
             - name: LIVE_PATH
               value: /etc/p-swamp/pmu/deployment_pmu_data_file_example.txt
             - name: REMOTE_URL
@@ -130,7 +134,7 @@ spec:
             failureThreshold: 3
           # The shared simulation steps a TOPS model in real time (about a third of a core)
           # and holds the CIM graph while it loads it (the demo grid's is a few hundred MB), on
-          # top of MAX_PIPELINES client runs.
+          # top of relaying MAX_RUNS client runs (the run workers read them).
           resources:
             requests:
               cpu: "500m"
@@ -287,6 +291,74 @@ spec:
             limits:
               cpu: "1"
               memory: "512Mi"
+---
+# Reads the streamer's client runs (ADR-021): each client's sources, paced, its frames
+# and its player's status on Kafka, where the server relays them to the client's page.
+# The server gives a new run to the replica running the fewest, so this scales by its
+# replicas; one that stops takes its runs with it (their pages say so, and a reload
+# starts the run on another). It reads the sources, so it gets the server's source
+# configuration (not the live feed's file: a client's run on the live feed follows the
+# server's shared run, and opens no stream here).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: p-swamp-run-worker
+  labels:
+    app: p-swamp-run-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: p-swamp-run-worker
+  template:
+    metadata:
+      labels:
+        app: p-swamp-run-worker
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: run-worker
+          image: p-swamp:latest
+          imagePullPolicy: Never
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            capabilities:
+              drop: [ALL]
+          command: ["python", "-m", "pswamp_core.worker"]
+          workingDir: /workspace/p-SWAMP/pipelines
+          # PSWAMP_KAFKA_HOST, PSWAMP_REMOTE_DATA_HOST: see p-swamp-hosts at the end.
+          envFrom:
+            - configMapRef:
+                name: p-swamp-hosts
+          env:
+            - name: PSWAMP_TRANSPORT
+              value: kafka:pswamp_core.transport.kafka:KafkaTransport
+            - name: KAFKA_BOOTSTRAP_SERVERS
+              value: $(PSWAMP_KAFKA_HOST):9092
+            - name: PSWAMP_WORKER_RUNS
+              value: pmu-test-streamer.toml
+            - name: PMU_TEST_STREAMER_SOURCES
+              value: sample:sample-replay,live:live-synthetic,remote:remote-history
+            - name: REMOTE_URL
+              value: http://$(PSWAMP_REMOTE_DATA_HOST):8100
+            # It reads the sources, and through them the CIM graph (it never writes it).
+            - name: PSWAMP_CIM_URL
+              value: http://$(PSWAMP_OXIGRAPH_HOST):7878
+            - name: LAZYCIM_DATA_DIR
+              value: /tmp/lazycim
+          # A playing client of the remote history costs a run worker about 5 % of a core.
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              cpu: "2"
+              memory: "1Gi"
 ---
 apiVersion: apps/v1
 kind: Deployment

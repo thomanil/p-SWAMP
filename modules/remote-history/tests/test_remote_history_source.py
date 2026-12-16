@@ -334,6 +334,39 @@ async def test_an_error_line_or_a_missing_end_fails_the_stream():
         [r async for r in cut.aread()]
 
 
+@pytest.mark.parametrize("failure", ["error line", "undescribed line"])
+async def test_what_comes_before_a_failing_line_in_the_same_chunk_is_still_read(failure):
+    """The lines of a chunk are decoded in one call; a line that fails the stream still fails
+    it where it stands, after the timestamps before it, as reading a line at a time would."""
+    from pswamp_models.remote_data import ErrorMessage, ErrorResponse, RecordResponse, RemoteDataQuery
+
+    first, second = (RecordResponse.test_record("q", FRAMES[i].timestamp, 1, "NO 12345").to_line() for i in (0, 1))
+    bad = (
+        ErrorResponse(mrid="q", v="v1", ts=T0, kind="error", msg=ErrorMessage(message="disk on fire")).to_line()
+        if failure == "error line"
+        else b'{"kind": "record", "msg": {"ts": "not a time"}}\n'
+    )
+    source = over(lines(first, b"\n", second, bad))  # one chunk, with a blank line in it
+    read = []
+    async with source._http() as http:
+        with pytest.raises(RuntimeError, match="disk on fire" if failure == "error line" else "does not describe"):
+            async for group in source._groups(http, "q", RemoteDataQuery()):
+                read.append(group[0].ts)
+    assert read == [FRAMES[0].timestamp]
+
+
+def test_frames_of_the_same_stations_share_one_header():
+    from pswamp_models.remote_data import RecordResponse
+
+    source = RemoteHistory(url="u")
+    records = [RecordResponse.test_record("q", T0, 1, station).msg for station in ("NO 12345", "NO 54321")]
+    one, two = source._frame(records, 50.0), source._frame(records, 50.0)
+    other = source._frame(records[:1], 50.0)
+    assert one.header is two.header and one.header.station == two.header.station
+    assert other.header is not one.header and other.header.stations == ["NO 12345"]
+    assert source._frame(records, 50.0).header == one.header  # a set seen before is rebuilt equal
+
+
 async def test_a_refused_query_says_the_status():
     refused = over(lambda request: httpx.Response(503, text="busy"))
     with pytest.raises(RuntimeError, match="HTTP 503"):

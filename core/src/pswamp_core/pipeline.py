@@ -45,9 +45,16 @@ carries the live run's error while its feed is down. A command for a module that
 reads the stream is refused meanwhile: that module's instance runs under the
 live run's key, for every viewer, so its settings are not one viewer's.
 
+**A client's run may be read in another process.** ``BaseRun`` is what a run is
+to its viewers (``latest``, ``frame``, ``changes()``, ``status()``, ``dispatch``):
+a ``PipelineRun`` reads its sources here, and a
+``pswamp_core.run_workers.RemoteRun`` relays one that a run worker reads (a
+``PipelineRun`` with ``hosted=True`` there), off what it publishes under its key.
+
 A **``PipelineRegistry``** keeps one run per key: it builds a run on first
 ``acquire``, keeps it through a reload, evicts it when idle or, at the cap,
-the least recently used one nobody is watching.
+the least recently used one nobody is watching, and builds a new one for a key
+whose run ``failed``.
 """
 
 from __future__ import annotations
@@ -83,6 +90,7 @@ if TYPE_CHECKING:
     from .transport import Transport, TransportSubscription
 
 __all__ = [
+    "BaseRun",
     "CapacityError",
     "NewestByClass",
     "Pipeline",
@@ -286,8 +294,297 @@ class Changes:
         self.close()
 
 
-class PipelineRun:
-    """One running pipeline under one key. See the module docstring.
+class BaseRun:
+    """What a run is to the pages that show it and the commands that steer it, wherever its
+    sources are read: ``PipelineRun`` reads them in this process, and
+    ``pswamp_core.run_workers.RemoteRun`` relays a run that a run worker reads.
+
+    It keeps the newest message of each class (``latest``) and the frame at the cursor
+    (``frame``), and wakes readers on every change (``changes()``). It takes the modules'
+    results for its key off the transport, dropping those from before its stream last
+    started over; follows the shared run of the live source its player is on; sends a
+    module instance that starts the sticky settings it was sent; and publishes commands
+    (``dispatch``). What a subclass adds is its player: its status, and the check that
+    refuses a player command before it is published.
+
+    Args: those of ``PipelineRun`` that every run has.
+    """
+
+    #: Whether a live source's frames come from that source's shared run: what a client's
+    #: run does, wherever it is read.
+    follows_live: bool = True
+    #: Set when the run cannot play on (the run worker that hosted it is gone): the
+    #: registry builds a new one for the next viewer rather than rejoin it.
+    failed: bool = False
+    #: A shared live run's: one per live source, run in the server (``start_live_runs``).
+    shared: bool = False
+
+    def __init__(
+        self,
+        key: str,
+        pipeline: Pipeline,
+        transport: Transport,
+        *,
+        run_id: int | None = None,
+        on_error: Callable[[str, ErrorEvent], None] | None = None,
+    ) -> None:
+        self.key = key
+        #: This run's id: a module host builds fresh instances for a new one.
+        self.run_id = next_run_id() if run_id is None else run_id
+        self._stream = 0
+        self.pipeline = pipeline
+        self.transport = transport
+        self._on_error = on_error
+        self.latest = NewestByClass()
+        self.outbox = Outbox(
+            transport,
+            app=pipeline.app,
+            key=str(self.stream_key),
+            keep_up=KeepUp(),
+            label=f"the server-side publisher for {key}",
+            on_undelivered=self._undelivered,
+        )
+        #: The frame at the cursor: the active source's, or the live run's while following it.
+        self.frame: DataModel | None = None
+        self._following: TransportSubscription | None = None
+        #: The shared live run's newest status, while following it.
+        self._followed_status: PlayerStatus | None = None
+        self._waiters: set[asyncio.Event] = set()
+        #: The last command of each sticky class sent to a module: sent again
+        #: to an instance of it that starts.
+        self._sticky: dict[type[Command], Command] = {}
+        #: The pipeline's sources, built once and never opened: what a source publishes.
+        self._catalog: SourceSet | None = None
+        self._subscriptions: list[TransportSubscription] = []
+        self._tasks: list[asyncio.Task] = []
+        self._started = False
+
+    # -- the player: what a subclass says -------------------------------------------
+
+    def _player_status(self) -> PlayerStatus:
+        """The status of this run's own player."""
+        raise NotImplementedError
+
+    def _validate_player(self, command: Command) -> None:
+        """Raise ``CommandRefused`` if this run's player refuses ``command`` now."""
+        raise NotImplementedError
+
+    def _source_of(self, command: Command) -> str | None:
+        """The live source whose own command ``command`` is, if any."""
+        return self.pipeline.source_commands.get(type(command))
+
+    def _runs(self, source: str) -> bool:
+        """Whether this run pumps the live source ``source`` itself (its shared run does)."""
+        return False
+
+    def _source_named(self, name: str) -> SourceModule:
+        """The source ``name`` of this run's pipeline, for what it publishes."""
+        if self._catalog is None:
+            self._catalog = self.pipeline.sources()
+        return self._catalog.instances[name]
+
+    async def start(self) -> None:
+        raise NotImplementedError
+
+    async def _teardown(self, reason: str) -> None:
+        raise NotImplementedError
+
+    # -- the view ---------------------------------------------------------------------
+
+    def status(self) -> PlayerStatus:
+        """The player's status as this run's viewer sees it: its own,
+        with the shared live run's error and end while following one."""
+        own = self._player_status()
+        followed = self._followed_status
+        if self._following is None or followed is None:
+            return own
+        return own.model_copy(update={"error": followed.error, "ended": followed.ended})
+
+    def changes(self) -> Changes:
+        """Wake-ups on every change; close it (or use ``with``) when done."""
+        return Changes(self._waiters)
+
+    @property
+    def stream_key(self) -> StreamKey:
+        """What this run publishes under now."""
+        return StreamKey(self.key, self.run_id, self._stream)
+
+    @property
+    def following(self) -> str | None:
+        """The key of the shared live run this run follows, if any."""
+        return None if self._following is None else self._following.key
+
+    def _remember(self, message: DataModel) -> None:
+        self.latest.remember(message)
+        self._wake()
+
+    def _wake(self) -> None:
+        for event in self._waiters:
+            event.set()
+
+    def _follow(self, status: PlayerStatus) -> None:
+        """Follow the shared run of the live source the player is on; stop
+        following when it leaves it."""
+        key = live_key(status.source) if status.mode == "live" and self.follows_live else None
+        following = None if self._following is None else self._following.key
+        if following == key:
+            return
+        self._unfollow()
+        # Results from the other side of the switch (this run's own, or the
+        # live run's) are not about what comes next.
+        self.latest.forget(*self.pipeline.results)
+        if key is None:
+            return
+        source = self._source_named(status.source)
+        model = source.model
+        # What the followed source says beside its frames, even if it was configured after the
+        # pipeline was read.
+        said = dict.fromkeys((*self.pipeline.source_outputs, *source.outputs[1:]))
+        self.frame = None
+        self._following = self.transport.subscribe(
+            model, PlayerStatus, *self.pipeline.results, *said, app=self.pipeline.app, key=key
+        )
+        self._tasks.append(asyncio.create_task(self._receive_followed(self._following, model), name=f"{self.key}.follow"))
+
+    def _unfollow(self) -> None:
+        if self._following is not None:
+            self._following.close()  # ends its _receive task
+            self._following = None
+        self._followed_status = None
+
+    def _undelivered(self, message: DataModel, error: Exception | None) -> None:
+        """What the outbox gave up on, to ``on_error``: a command or an error
+        report is someone's business; a ``PipelineClosed`` is nobody's."""
+        if self._on_error is None or isinstance(message, PipelineClosed):
+            return
+        if isinstance(message, ErrorEvent):
+            self._on_error(self.key, message)
+            return
+        what = message.name if isinstance(message, Command) else type(message).__name__
+        cause = f"{type(error).__name__}: {error}" if error is not None else "it waited in the queue past its deadline"
+        self._on_error(
+            self.key,
+            ErrorEvent(
+                timestamp=utcnow(),
+                source="server",
+                message=f"{what} was not delivered within {self.outbox.deadline:g} s, so it was not applied",
+                detail=cause,
+                request_id=getattr(message, "request_id", None),
+            ),
+        )
+
+    # -- commands -------------------------------------------------------------------
+
+    def dispatch(self, command: Command) -> None:
+        """Publish ``command`` on its topic, under this run's key.
+
+        A player command (a switch or a playback command) is validated first,
+        by the player, so a refusal raises ``CommandRefused`` here (the web
+        API's 409) and nothing is published. A
+        module command is published as it is: the module validates it where
+        it runs, and a refusal comes back as an ``ErrorEvent``. While the run
+        follows a shared live run, a command for a module that reads the
+        stream raises ``CommandRefused``: its instance for this view is the
+        live run's. A command nothing takes raises ``NoReceiver``.
+
+        A live source's own command goes to that source's shared run: on the
+        shared run itself it is validated first, as a player command is; from a
+        client's run it is published under the shared run's key, and refused
+        there, as an ``ErrorEvent`` under that key, if it does not apply.
+        """
+        source = self._source_of(command)
+        if source is not None:
+            if self._runs(source):
+                self._validate_player(command)
+                self.outbox.publish(command)
+            else:
+                self.outbox.publish(command, key=live_key(source))
+            return
+        if type(command) in ROUTER_COMMANDS:
+            self._validate_player(command)
+        else:
+            module = self.pipeline.module_for(type(command))
+            if module is None:
+                raise NoReceiver(f"{self.pipeline.app} has no receiver for {type(command).__name__}")
+            if self._following is not None and module.input_models():
+                raise CommandRefused(
+                    f"{module.name} reads the shared live run {self._following.key}, so its settings are not "
+                    f"per viewer: switch to a recording to change them"
+                )
+            if command.sticky:
+                self._sticky[type(command)] = command
+        self.outbox.publish(command)
+
+    # -- lifecycle ------------------------------------------------------------------
+
+    async def stop(self, reason: str = "stopped") -> None:
+        if self._started:
+            self._started = False
+            await finish(self._teardown(reason))  # to the end, even if cancelled meanwhile
+
+    def _take_results(self) -> None:
+        """Subscribe to the modules' results under this run's key, and to their instances'
+        starts when a module takes a sticky setting."""
+        app, key, subscribe = self.pipeline.app, self.key, self.transport.subscribe
+        if self.pipeline.results:
+            results = subscribe(*self.pipeline.results, app=app, key=key)
+            self._subscriptions.append(results)
+            self._tasks.append(asyncio.create_task(self._receive(results), name=f"{app}@{key}.results"))
+        if any(command.sticky for module in self.pipeline.modules for command in module.commands):
+            started = subscribe(ModuleStarted, app=app, key=key, overflow=Overflow.GROW)
+            self._subscriptions.append(started)
+            self._tasks.append(asyncio.create_task(self._resend_settings(started), name=f"{app}@{key}.started"))
+
+    async def _close_view(self) -> None:
+        """Stop following, and end every task and subscription of the run."""
+        self._unfollow()
+        await cancel_and_wait(*self._tasks)
+        for subscription in self._subscriptions:
+            subscription.close()
+
+    def _ours(self, key: str) -> bool:
+        """``key`` is this run's, not an earlier run's of the same key (a
+        plain key, as a test publishes by hand, counts as ours)."""
+        return StreamKey.parse(key).run_id in (0, self.run_id)
+
+    async def _receive(self, results: TransportSubscription) -> None:
+        async for key, result in results:
+            if not self._ours(key):
+                continue
+            stream = StreamKey.parse(key).stream
+            if 0 < stream < self._stream and getattr(result, "request_id", None) is None:
+                continue  # from before the stream started over, and nobody asked for it
+            self._remember(result)
+
+    async def _resend_settings(self, started: TransportSubscription) -> None:
+        """Send a module instance that starts the sticky settings this run
+        has sent its module, stamped now: a rebuilt instance has lost them,
+        and a command stamped long ago would be refused as late."""
+        async for key, message in started:
+            if not self._ours(key):
+                continue
+            for cls, command in list(self._sticky.items()):
+                module = self.pipeline.module_for(cls)
+                if module is not None and module.name == message.module:
+                    logger.info("%s: %s started; sending it %s again", self.key, module.name, command.name)
+                    self.outbox.publish(command.model_copy(update={"timestamp": utcnow()}))
+
+    async def _receive_followed(self, messages: TransportSubscription, frames: type[DataModel]) -> None:
+        async for _, message in messages:
+            if messages is not self._following:
+                return  # unfollowed: what is still queued belongs to the live run
+            if isinstance(message, PlayerStatus):
+                self._followed_status = message  # read through status(); this run's own stays in latest
+                self._wake()
+                continue
+            if type(message) is frames:
+                self.frame = message
+            self._remember(message)
+
+
+class PipelineRun(BaseRun):
+    """One running pipeline under one key, its sources read in this process. See the
+    module docstring.
 
     Args:
         key: What the run is isolated by: a client id, for a replay.
@@ -300,6 +597,12 @@ class PipelineRun:
             run could not put on the transport: a command not delivered within
             the outbox's deadline, or an error report itself. The web API hands
             it to the tray directly, since the tray is fed through the transport.
+        run_id: The run's id, when another process gave it one (the server, to a
+            run a run worker hosts); a new one otherwise.
+        hosted: Run a client's run for a relay in another process
+            (``pswamp_core.run_workers``): every frame and every ``PlayerStatus`` go on
+            the transport, which is where its viewers see it, and the relay, not this
+            run, follows a live source's shared run and takes the modules' results.
     """
 
     def __init__(
@@ -311,20 +614,20 @@ class PipelineRun:
         loop: bool = True,
         live_source: str | None = None,
         on_error: Callable[[str, ErrorEvent], None] | None = None,
+        run_id: int | None = None,
+        hosted: bool = False,
     ) -> None:
-        self.key = key
-        #: This run's id: a module host builds fresh instances for a new one.
-        self.run_id = next_run_id()
-        self._stream = 0
+        if hosted and live_source is not None:
+            raise ValueError(f"{key}: a shared live run runs in the server, never hosted")
+        super().__init__(key, pipeline, transport, run_id=run_id, on_error=on_error)
         #: The router's ``stream_mark`` when the stream number last went up.
         self._mark: tuple[int, int] | None = None
-        self.pipeline = pipeline
-        self.transport = transport
-        self._on_error = on_error
         self.sources = pipeline.sources()
         for source in self.sources.instances.values():
             source.bind(transport)
         self.shared = live_source is not None
+        self.hosted = hosted
+        self.follows_live = not (self.shared or hosted)
         if live_source is not None:
             self.sources.switch(live_source)
         #: A shared run's source's own commands, which it takes even when the pipeline was read
@@ -332,30 +635,9 @@ class PipelineRun:
         self._own: tuple[type[Command], ...] = tuple(self.sources.active.commands) if self.shared else ()
         #: Likewise what it says beside its frames, which it publishes.
         self._said: frozenset[type[DataModel]] = frozenset(self.sources.active.outputs[1:]) if self.shared else frozenset()
-        self.latest = NewestByClass()
-        self.outbox = Outbox(
-            transport,
-            app=pipeline.app,
-            key=str(self.stream_key),
-            keep_up=KeepUp(),
-            label=f"the server-side publisher for {key}",
-            on_undelivered=self._undelivered,
-        )
         # A client's run leaves live sources to their shared runs.
         self.router = ActiveSource(self.sources, self, loop=loop, follow_live=not self.shared)
-        #: The frame at the cursor: the active source's, or the live run's while following it.
-        self.frame: DataModel | None = None
-        self._following: TransportSubscription | None = None
-        #: The shared live run's newest status, while following it.
-        self._followed_status: PlayerStatus | None = None
-        self._waiters: set[asyncio.Event] = set()
-        #: The last command of each sticky class sent to a module: sent again
-        #: to an instance of it that starts.
-        self._sticky: dict[type[Command], Command] = {}
         self._inbox: CommandInbox | None = None
-        self._subscriptions: list[TransportSubscription] = []
-        self._tasks: list[asyncio.Task] = []
-        self._started = False
         #: The history sources with ``inputs`` whose ``feed`` setting names this shared run's live source
         #: (a recorder), each with the queue it is fed from. Only a shared run has any.
         self._tape_full: set[str] = set()
@@ -368,12 +650,33 @@ class PipelineRun:
             and getattr(source.settings, "feed", None) == live_source
         ]
 
-    # -- the router's sink, and the view ----------------------------------------------
+    # -- the player ----------------------------------------------------------------------
+
+    def _player_status(self) -> PlayerStatus:
+        return self.router.status()
+
+    def _validate_player(self, command: Command) -> None:
+        self.router.validate(command)
+
+    def _source_of(self, command: Command) -> str | None:
+        source = super()._source_of(command)
+        if source is None and type(command) in self._own:
+            source = self.sources.source
+        return source
+
+    def _runs(self, source: str) -> bool:
+        return self.shared and self.sources.source == source
+
+    def _source_named(self, name: str) -> SourceModule:
+        return self.sources.instances[name]
+
+    # -- the router's sink ----------------------------------------------------------------
 
     def publish(self, message: DataModel) -> None:
         """What the active source publishes: remembered here, and put on the transport
-        when a module reads it, it is an error, or it is a shared run's frame,
-        status, or what its live source says beside its frames."""
+        when a module reads it, it is an error, it is a shared run's frame,
+        status, or what its live source says beside its frames, or it is a hosted
+        run's frame or status."""
         mark = self.router.stream_mark
         if mark != self._mark:
             self._mark = mark
@@ -386,16 +689,18 @@ class PipelineRun:
         elif message is self.router.last_frame:
             self.frame = message
         self._remember(message)
-        shared = self.shared and (
+        shown = (self.shared or self.hosted) and (
             message is self.router.last_frame
             or isinstance(message, PlayerStatus)
             or type(message) in self.pipeline.source_outputs
             or type(message) in self._said
         )
-        if shared or type(message) in self.pipeline.inputs or isinstance(message, ErrorEvent):
-            # What a live source says beside its frames is a report: never dropped for a frame's room.
+        if shown or type(message) in self.pipeline.inputs or isinstance(message, ErrorEvent):
+            # What a live source says beside its frames is a report: never dropped for a frame's room;
+            # nor is a hosted run's status, which is all its relay knows of its player.
             said = type(message) in self.pipeline.source_outputs or type(message) in self._said
-            self.outbox.publish(message, keep=self.shared and said)
+            keep = (self.shared and said) or (self.hosted and isinstance(message, PlayerStatus))
+            self.outbox.publish(message, keep=keep)
 
     def _feed_tapes(self, item: object) -> None:
         for tape, queue in self._tapes:
@@ -456,127 +761,6 @@ class PipelineRun:
                 await feed(queue.get_nowait())
             await tape.teardown()
 
-    def status(self) -> PlayerStatus:
-        """The player's status as this run's viewer sees it: its router's,
-        with the shared live run's error and end while following one."""
-        own = self.router.status()
-        followed = self._followed_status
-        if self._following is None or followed is None:
-            return own
-        return own.model_copy(update={"error": followed.error, "ended": followed.ended})
-
-    def changes(self) -> Changes:
-        """Wake-ups on every change; close it (or use ``with``) when done."""
-        return Changes(self._waiters)
-
-    @property
-    def stream_key(self) -> StreamKey:
-        """What this run publishes under now."""
-        return StreamKey(self.key, self.run_id, self._stream)
-
-    @property
-    def following(self) -> str | None:
-        """The key of the shared live run this run follows, if any."""
-        return None if self._following is None else self._following.key
-
-    def _remember(self, message: DataModel) -> None:
-        self.latest.remember(message)
-        for event in self._waiters:
-            event.set()
-
-    def _follow(self, status: PlayerStatus) -> None:
-        """Follow the shared run of the live source the router is on; stop
-        following when it leaves it."""
-        key = live_key(status.source) if status.mode == "live" and not self.shared else None
-        following = None if self._following is None else self._following.key
-        if following == key:
-            return
-        self._unfollow()
-        # Results from the other side of the switch (this run's own, or the
-        # live run's) are not about what comes next.
-        self.latest.forget(*self.pipeline.results)
-        if key is None:
-            return
-        model = self.sources.active.model
-        # What the followed source says beside its frames, even if it was configured after the
-        # pipeline was read.
-        said = dict.fromkeys((*self.pipeline.source_outputs, *self.sources.active.outputs[1:]))
-        self.frame = None
-        self._following = self.transport.subscribe(
-            model, PlayerStatus, *self.pipeline.results, *said, app=self.pipeline.app, key=key
-        )
-        self._tasks.append(asyncio.create_task(self._receive_followed(self._following, model), name=f"{self.key}.follow"))
-
-    def _unfollow(self) -> None:
-        if self._following is not None:
-            self._following.close()  # ends its _receive task
-            self._following = None
-        self._followed_status = None
-
-    def _undelivered(self, message: DataModel, error: Exception | None) -> None:
-        """What the outbox gave up on, to ``on_error``: a command or an error
-        report is someone's business; a ``PipelineClosed`` is nobody's."""
-        if self._on_error is None or isinstance(message, PipelineClosed):
-            return
-        if isinstance(message, ErrorEvent):
-            self._on_error(self.key, message)
-            return
-        what = message.name if isinstance(message, Command) else type(message).__name__
-        cause = f"{type(error).__name__}: {error}" if error is not None else "it waited in the queue past its deadline"
-        self._on_error(
-            self.key,
-            ErrorEvent(
-                timestamp=utcnow(),
-                source="server",
-                message=f"{what} was not delivered within {self.outbox.deadline:g} s, so it was not applied",
-                detail=cause,
-                request_id=getattr(message, "request_id", None),
-            ),
-        )
-
-    # -- commands -------------------------------------------------------------------
-
-    def dispatch(self, command: Command) -> None:
-        """Publish ``command`` on its topic, under this run's key.
-
-        A player command (a switch or a playback command) is validated first,
-        by the router, so a refusal raises ``CommandRefused`` here (the web
-        API's 409) and nothing is published. A
-        module command is published as it is: the module validates it where
-        it runs, and a refusal comes back as an ``ErrorEvent``. While the run
-        follows a shared live run, a command for a module that reads the
-        stream raises ``CommandRefused``: its instance for this view is the
-        live run's. A command nothing takes raises ``NoReceiver``.
-
-        A live source's own command goes to that source's shared run: on the
-        shared run itself it is validated first, as a player command is; from a
-        client's run it is published under the shared run's key, and refused
-        there, as an ``ErrorEvent`` under that key, if it does not apply.
-        """
-        source = self.pipeline.source_commands.get(type(command))
-        if source is None and type(command) in self._own:
-            source = self.sources.source
-        if source is not None:
-            if self.shared and self.sources.source == source:
-                self.router.validate(command)
-                self.outbox.publish(command)
-            else:
-                self.outbox.publish(command, key=live_key(source))
-            return
-        if type(command) in ROUTER_COMMANDS:
-            self.router.validate(command)
-        else:
-            module = self.pipeline.module_for(type(command))
-            if module is None:
-                raise NoReceiver(f"{self.pipeline.app} has no receiver for {type(command).__name__}")
-            if self._following is not None and module.input_models():
-                raise CommandRefused(
-                    f"{module.name} reads the shared live run {self._following.key}, so its settings are not "
-                    f"per viewer: switch to a recording to change them"
-                )
-            if command.sticky:
-                self._sticky[type(command)] = command
-        self.outbox.publish(command)
 
     # -- lifecycle ------------------------------------------------------------------
 
@@ -591,14 +775,8 @@ class PipelineRun:
         own = (*self.pipeline.source_commands, *(c for c in self._own if c not in self.pipeline.source_commands))
         commands = subscribe(*ROUTER_COMMANDS, *own, app=app, key=key, overflow=Overflow.GROW)
         self._subscriptions.append(commands)
-        if self.pipeline.results:
-            results = subscribe(*self.pipeline.results, app=app, key=key)
-            self._subscriptions.append(results)
-            self._tasks.append(asyncio.create_task(self._receive(results), name=f"{app}@{key}.results"))
-        if any(command.sticky for module in self.pipeline.modules for command in module.commands):
-            started = subscribe(ModuleStarted, app=app, key=key, overflow=Overflow.GROW)
-            self._subscriptions.append(started)
-            self._tasks.append(asyncio.create_task(self._resend_settings(started), name=f"{app}@{key}.started"))
+        if not self.hosted:  # a hosted run's relay takes them
+            self._take_results()
         for tape, queue in self._tapes:
             if taken := self._tap_classes(tape):
                 tap = subscribe(*taken, app=app, key=key)
@@ -622,62 +800,14 @@ class PipelineRun:
         )
         self._inbox.start()
 
-    async def stop(self, reason: str = "stopped") -> None:
-        if self._started:
-            self._started = False
-            await finish(self._teardown(reason))  # to the end, even if cancelled meanwhile
-
     async def _teardown(self, reason: str) -> None:
         if self._inbox is not None:
             await self._inbox.stop()
         await self.router.stop()
-        self._unfollow()
-        await cancel_and_wait(*self._tasks)
-        for subscription in self._subscriptions:
-            subscription.close()
+        await self._close_view()
         self.outbox.publish(PipelineClosed(timestamp=utcnow(), reason=reason))
         await self.outbox.close()
         await self.sources.close()
-
-    def _ours(self, key: str) -> bool:
-        """``key`` is this run's, not an earlier run's of the same key (a
-        plain key, as a test publishes by hand, counts as ours)."""
-        return StreamKey.parse(key).run_id in (0, self.run_id)
-
-    async def _receive(self, results: TransportSubscription) -> None:
-        async for key, result in results:
-            if not self._ours(key):
-                continue
-            stream = StreamKey.parse(key).stream
-            if 0 < stream < self._stream and getattr(result, "request_id", None) is None:
-                continue  # from before the stream started over, and nobody asked for it
-            self._remember(result)
-
-    async def _resend_settings(self, started: TransportSubscription) -> None:
-        """Send a module instance that starts the sticky settings this run
-        has sent its module, stamped now: a rebuilt instance has lost them,
-        and a command stamped long ago would be refused as late."""
-        async for key, message in started:
-            if not self._ours(key):
-                continue
-            for cls, command in list(self._sticky.items()):
-                module = self.pipeline.module_for(cls)
-                if module is not None and module.name == message.module:
-                    logger.info("%s: %s started; sending it %s again", self.key, module.name, command.name)
-                    self.outbox.publish(command.model_copy(update={"timestamp": utcnow()}))
-
-    async def _receive_followed(self, messages: TransportSubscription, frames: type[DataModel]) -> None:
-        async for _, message in messages:
-            if messages is not self._following:
-                return  # unfollowed: what is still queued belongs to the live run
-            if isinstance(message, PlayerStatus):
-                self._followed_status = message  # read through status(); this run's own stays in latest
-                for event in self._waiters:
-                    event.set()
-                continue
-            if type(message) is frames:
-                self.frame = message
-            self._remember(message)
 
     async def _repeat_status(self) -> None:
         """A shared run's status, again every ``_STATUS_EVERY_S`` while its
@@ -687,7 +817,6 @@ class PipelineRun:
             status = self.router.status()
             if status.error is not None:
                 self.outbox.publish(status)
-
 
 async def start_live_runs(
     pipeline: Pipeline, transport: Transport, *, on_error: Callable[[str, ErrorEvent], None] | None = None
@@ -707,7 +836,7 @@ class CapacityError(RuntimeError):
     """Every slot holds a run someone is still watching."""
 
 
-R = TypeVar("R", bound=PipelineRun)
+R = TypeVar("R", bound=BaseRun)
 
 
 class _Entry(Generic[R]):
@@ -728,6 +857,8 @@ class PipelineRegistry(Generic[R]):
     - **Never more than ``max_runs``, even mid-build.** At the cap a new key
       evicts the least recently used run nobody is watching; if all are
       watched, ``CapacityError``.
+    - **A run that ``failed`` is not rejoined**: the next ``acquire`` of its
+      key stops it and builds a new one (a run worker that hosted it is gone).
     """
 
     def __init__(self, factory: Callable[[str], R], *, max_runs: int = 8, idle_seconds: float = 300.0) -> None:
@@ -781,6 +912,18 @@ class PipelineRegistry(Generic[R]):
         try:
             async with self._locks.setdefault(key, asyncio.Lock()):
                 entry = self._entries.get(key)
+                watched = 0
+                if entry is not None and getattr(entry.run, "failed", False):
+                    # It cannot play on (its run worker is gone): a new one, for this viewer and
+                    # any reload. Sockets still on the old one release this key's entry as before.
+                    del self._entries[key]
+                    if entry.evict_task is not None:
+                        entry.evict_task.cancel()
+                    watched = entry.sockets
+                    with contextlib.suppress(Exception):
+                        await entry.run.stop("failed")
+                    logger.info("run for %s failed; building a new one", key)
+                    entry = None
                 if entry is not None:
                     if entry.evict_task is not None:
                         entry.evict_task.cancel()
@@ -799,7 +942,7 @@ class PipelineRegistry(Generic[R]):
                             await run.stop()
                         raise
                     entry = self._entries[key] = _Entry(run)
-                    entry.sockets = 1
+                    entry.sockets = watched + 1
                 finally:
                     self._pending -= 1
                 logger.info("run started for %s (%d/%d)", key, self.live, self.max_runs)

@@ -102,5 +102,7 @@ def test_the_latest_scada_values_are_one_update_that_does_not_move_the_stamp(sto
     watch, scans = GraphVersion(store), store.scans()
     store.put_measurements(values)
     assert latest() == ["1.5"] and store.scans() == scans + 1 and watch.changed() is False
+    store.put_measurements('<urn:uuid:v> <http://iec.ch/TC57/CIM100#AnalogValue.value> "2.5"^^<http://www.w3.org/2001/XMLSchema#double> .')
+    assert latest() == ["2.5"] and store.scans() == scans + 2 and watch.changed() is False
     store.reset()
     assert latest() == []

@@ -94,6 +94,15 @@ def test_the_job_summary_is_a_markdown_table_with_the_failures():
     assert "| worker CPU % | – | – |" in text and "- 8 clients: no stalls" in text
 
 
+def test_the_table_shows_every_sampled_service_after_the_server_and_the_worker():
+    one = {"summary": passing(), "containers": {"kafka": {"cpu": 40.0, "mem_mib": 600.0}}}
+    two = {"summary": passing(), "containers": {"remote-data-stub": {"cpu": 12.0, "mem_mib": None}}}
+    head, rows = load.grid([one, two])
+    names = [row[0] for row in rows]
+    assert names.index("server CPU %") < names.index("worker CPU %") < names.index("kafka CPU %") < names.index("remote-data-stub CPU %")
+    assert ["kafka CPU %", "40", "–"] in rows and ["remote-data-stub MiB", "–", "–"] in rows
+
+
 # --- the warm-up's wait for the server's start ----------------------------------------
 
 
@@ -146,3 +155,22 @@ def test_the_job_summary_carries_the_warm_up_notes():
     level = {"summary": passing(), "containers": {}, "checks": []}
     assert "Warm-up" not in load.markdown([level], [])
     assert "- not started after 180 s" in load.markdown([level], [], ["not started after 180 s: the grid"])
+
+
+def test_a_service_s_replicas_are_summed_per_sampling_pass():
+    from datetime import datetime, timedelta, timezone
+
+    from pswamp_tools.load import window
+
+    t0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    rows = [
+        (t0, "run-worker", 30.0, 100.0),
+        (t0, "run-worker", 10.0, 120.0),
+        (t0, "server", 50.0, 400.0),
+        (t0 + timedelta(seconds=1), "run-worker", 50.0, 110.0),
+        (t0 + timedelta(seconds=1), "run-worker", 30.0, 130.0),
+        (t0 + timedelta(seconds=1), "server", 70.0, 410.0),
+        (t0 + timedelta(seconds=9), "server", 99.0, 999.0),  # past the window
+    ]
+    out = window(rows, ["run-worker", "server", "kafka"], t0, t0 + timedelta(seconds=2))
+    assert out == {"run-worker": {"cpu": 60.0, "mem_mib": 240.0}, "server": {"cpu": 60.0, "mem_mib": 410.0}}

@@ -15,6 +15,8 @@
 #   playwright-e2e    — provisional browser tests
 #   windows-checks    — `pswamp check` and `pswamp test server` on Windows, so the
 #                       CLI's "works natively on Windows" promise is enforced
+#   load-test         — `pswamp test load` at 1 client on the compose
+#                       stack; starts at once, beside the other jobs
 
 # Making these block a merge is a repo setting: Settings → Branches → protection
 # for main → "Require status checks to pass", selecting the four JOB names above.
@@ -265,3 +267,107 @@ jobs:
         run: uv run pswamp check
       - name: Server, core, modules and tools unit tests
         run: uv run pswamp test server
+
+  # --- Load test ----------------------------------------------------------------
+  #
+  # The PMU test streamer under load on the compose stack (server, Kafka, both
+  # workers, the remote data stub): 1 client, its own run on the remote history,
+  # against the thresholds of `uv run pswamp test load --help`. The table goes to the job summary, every client's numbers to
+  # the load-test artifact. Starts at once, beside the other jobs: each has a
+  # runner of its own, so they do not load it. NOT a required check: add it to
+  # branch protection once it has proven stable on these runners.
+  load-test:
+    timeout-minutes: 45
+    runs-on: ubuntu-latest
+    env:
+      # The run cap, above every run the bisection below leaves paused, so no
+      # level has a run evicted from under it.
+      PMU_TEST_STREAMER_MAX_RUNS: "64"
+      # No PSWAMP_CIM_PATH, unlike the other jobs: the live grid runs on Nordic44 (LazyCIM
+      # downloads it when the server starts), so its cost on the server is part of what is measured.
+    steps:
+      - uses: actions/checkout@v5
+
+      # uv for the load test's clients, which run in the server's locked
+      # environment, as the smoke test's do.
+      - uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+      - run: uv python install 3.12
+
+      # The shared type=gha layer cache, tagged as compose names the image, so
+      # `compose up --no-build` below runs this build rather than making another.
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image under test
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          tags: p-swamp:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Start the compose stack
+        run: docker compose up -d --no-build --wait
+
+      # --url: test this stack, don't manage its lifecycle.
+      # TODO: 1 client only for now; raise it to 1,2,4 soon, once a bit more of the
+      # performance cleanup is done. At 1,2,4 (bcc92c2, run 49539110929) 1 client
+      # passed, while 2 and 4 fell short on frame rate, pace and /healthz p99
+      # (~590 ms), with the server process past one core.
+      - name: Load test, 1 client
+        run: uv run pswamp test load --url http://127.0.0.1:8000 --clients 1 --steady 30 --json load-test.json
+
+      # TMP (remove before merge): the most clients this runner serves. A bisection
+      # between the 1 client above and 16, each probe one 60 s level on this same
+      # stack (as one `--clients` list would be), then the edge probed once more
+      # each way, since one probe can be noise. The verdict and every probe go to
+      # the job summary, each probe's numbers to the artifact.
+      - name: TMP load test, the limit by bisection
+        shell: bash
+        run: |
+          log=()
+          probe() {  # probe N TAG: 0 when N clients pass every check, 1 when one is over a threshold
+            local n=$1 out="probe-$1-$2.json" code=0 failed
+            echo "### Bisection: $n clients ($2)" >> "$GITHUB_STEP_SUMMARY"
+            uv run pswamp test load --url http://127.0.0.1:8000 --clients "$n" --steady 60 --warmup 0 --json "$out" || code=$?
+            if ! jq -e '.levels[0].checks' "$out" > /dev/null 2>&1; then
+              echo "::error::the probe at $n clients did not run (exit code $code)"
+              exit 1
+            fi
+            failed=$(jq -r '[.levels[0].checks[] | select(.passed | not) | .check] | join("; ")' "$out")
+            if [ -z "$failed" ]; then log+=("$n clients ($2): pass"); return 0; fi
+            log+=("$n clients ($2): fail, $failed")
+            return 1
+          }
+          lo=1 hi=17  # 1 passed above; 17 is never probed
+          while [ $((hi - lo)) -gt 1 ]; do
+            mid=$(((lo + hi) / 2))
+            if probe "$mid" bisect; then lo=$mid; else hi=$mid; fi
+          done
+          if [ "$hi" -gt 16 ]; then verdict="every level up to 16 clients passes"; else verdict="$lo clients pass and $hi fail"; fi
+          if [ "$lo" -gt 1 ] && ! probe "$lo" repeat; then verdict="$verdict, but $lo failed when repeated: the edge is noisy"; fi
+          if [ "$hi" -le 16 ] && probe "$hi" repeat; then verdict="$verdict, but $hi passed when repeated: the edge is noisy"; fi
+          { echo "## The limit on this runner"; echo; echo "**$verdict**."; echo; printf -- '- %s\n' "${log[@]}"; } >> "$GITHUB_STEP_SUMMARY"
+          echo "$verdict"
+          printf -- '%s\n' "${log[@]}"
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --tail 100 server module-worker batch-worker remote-data-stub || true
+
+      - uses: actions/upload-artifact@v5
+        if: always()
+        with:
+          name: load-test
+          path: |
+            load-test.json
+            probe-*.json
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Stop the stack
+        if: always()
+        run: docker compose down --remove-orphans || true

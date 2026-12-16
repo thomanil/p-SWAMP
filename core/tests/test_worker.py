@@ -49,3 +49,15 @@ def test_a_worker_needs_a_broker_and_something_to_host(pipeline_file, monkeypatc
     monkeypatch.setenv("PSWAMP_WORKER_PIPELINES", "nowhere.toml")
     assert worker.main() == 2
     assert "no such pipeline file" in capsys.readouterr().err
+
+
+def test_a_run_worker_names_the_pipelines_whose_runs_it_runs(pipeline_file, monkeypatch, capsys):
+    monkeypatch.setenv("PSWAMP_TRANSPORT", "kafka:pswamp_core.transport.kafka:KafkaTransport")
+    monkeypatch.setenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:1")
+    monkeypatch.delenv("PSWAMP_WORKER_PIPELINES", raising=False)
+    monkeypatch.setenv("PSWAMP_WORKER_RUNS", "app")
+    assert worker.main() == 2
+    assert "PSWAMP_WORKER_RUNS: 'app' is not a pipeline file" in capsys.readouterr().err
+    monkeypatch.setenv("PSWAMP_WORKER_RUNS", "")
+    assert worker.main() == 2
+    assert "PSWAMP_WORKER_RUNS no runs" in capsys.readouterr().err

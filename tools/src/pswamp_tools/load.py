@@ -47,8 +47,10 @@ STARTED = (
 STARTUP_WAIT_S = 180.0
 #: One GET's timeout: the channel list itself waits up to a minute for the live grid's first frame.
 _STARTUP_GET_S = 70.0
-#: The services whose CPU and memory the table shows, when compose runs them, and their labels.
-SHOWN = {"server": "server", "module-worker": "worker"}
+#: The services the table always shows, first, with their labels. Every other compose service
+#: the sampler saw (each worker, the stub, Kafka, Oxigraph) follows, under its own name, so a
+#: level shows which process ran out of CPU, whichever it is.
+SHOWN = {"server": "server", "run-worker": "run workers", "module-worker": "worker"}
 
 
 @dataclass(frozen=True)
@@ -231,13 +233,30 @@ class StatsSampler:
             self._thread.join(timeout=35)
 
     def window(self, start: datetime, end: datetime) -> dict[str, dict[str, float | None]]:
-        """Per service: mean CPU % (of one core) and the last memory reading in [start, end]."""
-        out: dict[str, dict[str, float | None]] = {}
-        for service in sorted(set(self.services.values())):
-            rows = [r for r in self.rows if r[1] == service and start <= r[0] <= end]
-            if rows:
-                out[service] = {"cpu": sum(r[2] for r in rows) / len(rows), "mem_mib": rows[-1][3]}
-        return out
+        """Per service: mean CPU % (of one core) and the last memory reading in [start, end],
+        each the sum over the service's containers (its replicas: the run workers')."""
+        return window(self.rows, sorted(set(self.services.values())), start, end)
+
+
+def window(
+    rows: list[tuple[datetime, str, float, float | None]], services: list[str], start: datetime, end: datetime
+) -> dict[str, dict[str, float | None]]:
+    """``StatsSampler.window`` over ``rows`` (time, service, CPU %, MiB): one sample of a
+    service is the sum of its containers' rows of one pass, which share a time."""
+    out: dict[str, dict[str, float | None]] = {}
+    for service in services:
+        passes: dict[datetime, list[tuple[float, float | None]]] = {}
+        for when, name, cpu, mem in rows:
+            if name == service and start <= when <= end:
+                passes.setdefault(when, []).append((cpu, mem))
+        if passes:
+            last = passes[max(passes)]
+            mems = [mem for _, mem in last]
+            out[service] = {
+                "cpu": sum(sum(cpu for cpu, _ in sample) for sample in passes.values()) / len(passes),
+                "mem_mib": None if any(mem is None for mem in mems) else sum(mems),  # type: ignore[arg-type]
+            }
+    return out
 
 
 # --- the report ----------------------------------------------------------------------
@@ -250,8 +269,15 @@ def _num(value: float | None, form: str) -> str:
     return "–" if value is None else format(value, form)
 
 
-def metrics(level: dict) -> list[tuple[str, str]]:
-    """One level as ``(metric, value)`` rows: the table's column for it."""
+def services(levels: list[dict]) -> list[str]:
+    """The services the table shows: ``SHOWN``'s, then every other one sampled in any level, by name."""
+    seen = {service for level in levels for service in level["containers"]}
+    return [*SHOWN, *sorted(seen - set(SHOWN))]
+
+
+def metrics(level: dict, shown: list[str] | None = None) -> list[tuple[str, str]]:
+    """One level as ``(metric, value)`` rows: the table's column for it, with a CPU and a
+    memory row for each of ``shown`` (default ``services([level])``)."""
     s = level["summary"]
     rows = [
         ("Served", f"{s['served']}/{s['clients']}"),
@@ -263,8 +289,11 @@ def metrics(level: dict) -> list[tuple[str, str]]:
         ("Seek ms max", _ms(s.get("seek_s_max"))),
         ("Summary ms max", _ms(s.get("summary_s_max"))),
         ("/healthz ms p99", _num(s.get("healthz_ms_p99"), ".1f")),
+        ("Driver CPU %", _num(None if s.get("driver_cpu") is None else s["driver_cpu"] * 100, ".0f")),
+        ("Driver lag ms p99", _num(s.get("driver_lag_ms_p99"), ".0f")),
     ]
-    for service, label in SHOWN.items():
+    for service in services([level]) if shown is None else shown:
+        label = SHOWN.get(service, service)
         seen = level["containers"].get(service)
         rows.append((f"{label} CPU %", "–" if not seen else f"{seen['cpu']:.0f}"))
         rows.append((f"{label} MiB", "–" if not seen or seen["mem_mib"] is None else f"{seen['mem_mib']:.0f}"))
@@ -273,7 +302,8 @@ def metrics(level: dict) -> list[tuple[str, str]]:
 
 def grid(levels: list[dict]) -> tuple[list[str], list[list[str]]]:
     """Headers (``Clients``, then each level's count) and one row per metric."""
-    columns = [metrics(level) for level in levels]
+    shown = services(levels)
+    columns = [metrics(level, shown) for level in levels]
     names = [name for name, _ in columns[0]] if columns else []
     rows = [[name, *(column[i][1] for column in columns)] for i, name in enumerate(names)]
     return ["Clients", *(str(level["summary"]["clients"]) for level in levels)], rows
@@ -289,7 +319,8 @@ def print_table(levels: list[dict]) -> None:
     _ui.console.print(table)
     _ui.info("Min/max: the worst client. Pace: stream time per wall second.")
     _ui.info("Stalls: gaps over 3 frame intervals. Stats: messages with frame stats.")
-    _ui.info("CPU: % of one core, steady-window mean. MiB: the last reading.")
+    _ui.info("CPU: % of one core, steady-window mean. MiB: the last reading. A service's replicas are summed.")
+    _ui.info("Driver: the load test's own process; past ~90 % CPU or 50 ms lag it understates the server.")
 
 
 def markdown(levels: list[dict], failures: list[str], warm_notes: tuple[str, ...] | list[str] = ()) -> str:

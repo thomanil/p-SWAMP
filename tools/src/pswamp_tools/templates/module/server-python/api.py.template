@@ -8,7 +8,7 @@ from fastapi import APIRouter, FastAPI, WebSocket
 from pydantic import BaseModel, Field
 from shared import app_pipeline, connected_pipeline, push_changes, run_registry, serve_pipeline
 
-from pswamp_core.pipeline import PipelineRun
+from pswamp_core.pipeline import BaseRun
 from pswamp_models.__PKG__ import __NAME__Result
 from pswamp_models.player import PlayerStatus
 
@@ -31,7 +31,7 @@ class __NAME__State(BaseModel):
     result: __NAME__Result | None = Field(description="The module's latest result; null until the first.")
 
 
-def state_message(run: PipelineRun) -> __NAME__State:
+def state_message(run: BaseRun) -> __NAME__State:
     return __NAME__State(player=run.status(), result=run.latest.get(__NAME__Result))
 
 

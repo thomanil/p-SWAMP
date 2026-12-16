@@ -66,8 +66,9 @@ _last_run_id = 0
 def next_run_id() -> int:
     """A new run id: milliseconds since the epoch, past the last one given.
 
-    Ordered across processes because only the server builds runs, and it runs
-    as one replica. If the clock steps back across a server restart, a module
+    Ordered across processes because only the server makes run ids, and it
+    runs as one replica: a run a run worker runs takes the id the server gave it
+    (``pswamp_core.run_workers``). If the clock steps back across a server restart, a module
     host takes the new run's messages for an older run's, and drops them,
     until the clock passes the old run id.
     """

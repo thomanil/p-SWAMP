@@ -213,16 +213,25 @@ class Store:
         bindings = found["results"]["bindings"]
         return int(bindings[0]["v"]["value"]) if bindings else 0
 
-    def put_measurements(self, graph: Graph) -> None:
-        """Replace the latest SCADA values (``MEASUREMENTS_GRAPH``) with ``graph``, and count the scan, in
-        one update. The version stamp does not move: a measurement is not an edit of the grid."""
+    def put_measurements(self, values: Graph | str) -> None:
+        """Replace the latest SCADA values (``MEASUREMENTS_GRAPH``) with ``values``, and count the scan, in
+        one update. The version stamp does not move: a measurement is not an edit of the grid.
+
+        Args:
+            values: The values, as a graph or as its triples in N-Triples, one a line. A writer that
+                writes every scan writes text: a scan of Nordic44 is some 4000 triples, which cost about
+                20 ms of interpreter time to build as a graph, and a tenth of that as text, with the
+                server's event loop waiting for the interpreter meanwhile. A ``LocalStore`` parses it.
+        """
         self._check_owned("write to")
         if isinstance(self.backend, LocalStore):
+            graph = values if isinstance(values, Graph) else Graph().parse(data=values, format="nt")
             with self.backend._lock:
                 self.backend.put(MEASUREMENTS_GRAPH, graph, replace=True)
                 self.backend.update(_SCAN_BUMP)
             return
-        insert = f"{_insert(MEASUREMENTS_GRAPH, list(graph))} ;\n" if len(graph) else ""
+        body = values if isinstance(values, str) else _ntriples(values)
+        insert = f"{_insert_text(MEASUREMENTS_GRAPH, body)} ;\n" if body.strip() else ""
         self.backend.update(f"CLEAR SILENT GRAPH <{MEASUREMENTS_GRAPH}> ;\n{insert}{_SCAN_BUMP}")
 
     def loaded(self) -> bool:
@@ -300,7 +309,14 @@ class Store:
 
 
 def _insert(graph: str, triples: list) -> str:
-    body = "\n".join(f"{s.n3()} {p.n3()} {o.n3()} ." for s, p, o in triples)
+    return _insert_text(graph, _ntriples(triples))
+
+
+def _ntriples(triples) -> str:
+    return "\n".join(f"{s.n3()} {p.n3()} {o.n3()} ." for s, p, o in triples)
+
+
+def _insert_text(graph: str, body: str) -> str:
     return f"INSERT DATA {{ GRAPH <{graph}> {{\n{body}\n}} }}"
 
 
