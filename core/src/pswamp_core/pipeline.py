@@ -45,9 +45,16 @@ carries the live run's error while its feed is down. A command for a module that
 reads the stream is refused meanwhile: that module's instance runs under the
 live run's key, for every viewer, so its settings are not one viewer's.
 
+**A client's run may be read in another process.** ``BaseRun`` is what a run is
+to its viewers (``latest``, ``frame``, ``changes()``, ``status()``, ``dispatch``):
+a ``PipelineRun`` reads its sources here, and a
+``pswamp_core.run_workers.RemoteRun`` relays one that a run worker reads (a
+``PipelineRun`` with ``hosted=True`` there), off what it publishes under its key.
+
 A **``PipelineRegistry``** keeps one run per key: it builds a run on first
 ``acquire``, keeps it through a reload, evicts it when idle or, at the cap,
-the least recently used one nobody is watching.
+the least recently used one nobody is watching, and builds a new one for a key
+whose run ``failed``.
 """
 
 from __future__ import annotations

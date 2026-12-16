@@ -8,8 +8,8 @@ x-transport: &transport
 # The streamer's sources, name:entry-point: the in-image recording
 # (sample-replay), the synthetic live feed (live-synthetic), a year of
 # history with outages from the remote data service below (remote-history,
-# which reads REMOTE_URL). Whoever reads the sources (the server, and the worker
-# hosting the range summary) gets these. Not the live grid simulation
+# which reads REMOTE_URL). Whoever reads the sources (the server, the run
+# workers and the worker hosting the range summary) gets these. Not the live grid simulation
 # (rtsim-from-cim): that is the grid-monitor pipeline's one source
 # (pipelines/grid-monitor.toml), and naming it here too would start a second one.
 x-streamer-sources: &streamer-sources
@@ -59,6 +59,10 @@ services:
       # The streamer's run cap, from the shell when set (more than 8 clients:
       # a load test, many browser tabs); 8 otherwise, as in the code.
       PMU_TEST_STREAMER_MAX_RUNS: "${PMU_TEST_STREAMER_MAX_RUNS:-8}"
+      # Where the streamer's client runs are read: by the run workers below, which
+      # this server relays (ADR-021), unless the shell says server
+      # (PMU_TEST_STREAMER_RUNS=server: every run in this process, as before them).
+      PMU_TEST_STREAMER_RUNS: "${PMU_TEST_STREAMER_RUNS:-workers}"
       # Random load variations in the live grid simulation (modules/rtsim-from-cim, "Load
       # variations"), from the shell: off unless RTSIM_LOAD_NOISE=on. Only for a grid whose
       # machines have governors (not stock Nordic44, nor the sample grid): with none, the
@@ -210,6 +214,32 @@ services:
           action: rebuild
         - path: uv.lock
           action: rebuild
+
+  # Reads the streamer's client runs (ADR-021): each client's sources, paced,
+  # its frames and its player's status published to Kafka, where the server
+  # relays them to the client's page and sends its commands. Two replicas, and
+  # the server gives each new run to the one running the fewest; more with
+  # `docker compose up --scale run-worker=N`. A run worker that stops takes its
+  # runs with it: their pages say so, and a reload starts the run on another.
+  # It reads the sources, so it gets the server's <APP>_SOURCES, and the CIM
+  # graph, which the frames are tied to.
+  run-worker:
+    build: .
+    image: p-swamp:latest
+    command: ["python", "-m", "pswamp_core.worker"]
+    working_dir: /workspace/p-SWAMP/pipelines
+    environment:
+      <<: [*transport, *streamer-sources, *cim]
+      PSWAMP_WORKER_RUNS: "pmu-test-streamer.toml"
+    deploy:
+      replicas: 2
+    depends_on:
+      kafka:
+        condition: service_healthy
+      remote-data-stub:
+        condition: service_healthy
+    restart: unless-stopped
+    develop: *worker-watch
 
   # The range summary in a worker of its own: a batch query over a recording,
   # with its own CPU budget, so a heavy one cannot slow the frame-rate modules.

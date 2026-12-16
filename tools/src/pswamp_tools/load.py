@@ -50,7 +50,7 @@ _STARTUP_GET_S = 70.0
 #: The services the table always shows, first, with their labels. Every other compose service
 #: the sampler saw (each worker, the stub, Kafka, Oxigraph) follows, under its own name, so a
 #: level shows which process ran out of CPU, whichever it is.
-SHOWN = {"server": "server", "module-worker": "worker"}
+SHOWN = {"server": "server", "run-worker": "run workers", "module-worker": "worker"}
 
 
 @dataclass(frozen=True)
@@ -233,13 +233,30 @@ class StatsSampler:
             self._thread.join(timeout=35)
 
     def window(self, start: datetime, end: datetime) -> dict[str, dict[str, float | None]]:
-        """Per service: mean CPU % (of one core) and the last memory reading in [start, end]."""
-        out: dict[str, dict[str, float | None]] = {}
-        for service in sorted(set(self.services.values())):
-            rows = [r for r in self.rows if r[1] == service and start <= r[0] <= end]
-            if rows:
-                out[service] = {"cpu": sum(r[2] for r in rows) / len(rows), "mem_mib": rows[-1][3]}
-        return out
+        """Per service: mean CPU % (of one core) and the last memory reading in [start, end],
+        each the sum over the service's containers (its replicas: the run workers')."""
+        return window(self.rows, sorted(set(self.services.values())), start, end)
+
+
+def window(
+    rows: list[tuple[datetime, str, float, float | None]], services: list[str], start: datetime, end: datetime
+) -> dict[str, dict[str, float | None]]:
+    """``StatsSampler.window`` over ``rows`` (time, service, CPU %, MiB): one sample of a
+    service is the sum of its containers' rows of one pass, which share a time."""
+    out: dict[str, dict[str, float | None]] = {}
+    for service in services:
+        passes: dict[datetime, list[tuple[float, float | None]]] = {}
+        for when, name, cpu, mem in rows:
+            if name == service and start <= when <= end:
+                passes.setdefault(when, []).append((cpu, mem))
+        if passes:
+            last = passes[max(passes)]
+            mems = [mem for _, mem in last]
+            out[service] = {
+                "cpu": sum(sum(cpu for cpu, _ in sample) for sample in passes.values()) / len(passes),
+                "mem_mib": None if any(mem is None for mem in mems) else sum(mems),  # type: ignore[arg-type]
+            }
+    return out
 
 
 # --- the report ----------------------------------------------------------------------
@@ -302,7 +319,7 @@ def print_table(levels: list[dict]) -> None:
     _ui.console.print(table)
     _ui.info("Min/max: the worst client. Pace: stream time per wall second.")
     _ui.info("Stalls: gaps over 3 frame intervals. Stats: messages with frame stats.")
-    _ui.info("CPU: % of one core, steady-window mean. MiB: the last reading.")
+    _ui.info("CPU: % of one core, steady-window mean. MiB: the last reading. A service's replicas are summed.")
     _ui.info("Driver: the load test's own process; past ~90 % CPU or 50 ms lag it understates the server.")
 
 

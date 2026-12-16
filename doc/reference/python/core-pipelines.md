@@ -19,6 +19,10 @@ by their entry points. These are what load it, run it, and host its modules.
 
 ::: pswamp_core.worker
 
+## Run workers
+
+::: pswamp_core.run_workers
+
 ## Relays
 
 ::: pswamp_core.relay
