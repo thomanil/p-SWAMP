@@ -94,6 +94,15 @@ def test_the_job_summary_is_a_markdown_table_with_the_failures():
     assert "| worker CPU % | – | – |" in text and "- 8 clients: no stalls" in text
 
 
+def test_the_table_shows_every_sampled_service_after_the_server_and_the_worker():
+    one = {"summary": passing(), "containers": {"kafka": {"cpu": 40.0, "mem_mib": 600.0}}}
+    two = {"summary": passing(), "containers": {"remote-data-stub": {"cpu": 12.0, "mem_mib": None}}}
+    head, rows = load.grid([one, two])
+    names = [row[0] for row in rows]
+    assert names.index("server CPU %") < names.index("worker CPU %") < names.index("kafka CPU %") < names.index("remote-data-stub CPU %")
+    assert ["kafka CPU %", "40", "–"] in rows and ["remote-data-stub MiB", "–", "–"] in rows
+
+
 # --- the warm-up's wait for the server's start ----------------------------------------
 
 
