@@ -45,7 +45,17 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, ClassVar
 
-from pswamp_models.common import Command, ErrorEvent, ModuleStarted, PipelineClosed, ResultEnvelope, stamp_sent_at
+from pswamp_models.common import (
+    Command,
+    ErrorEvent,
+    ModuleStarted,
+    PipelineClosed,
+    ResultEnvelope,
+    RunClose,
+    RunGone,
+    RunOpen,
+    stamp_sent_at,
+)
 
 from ..keep_up import KeepUp, KeepUpMonitor
 from ..log import get_logger
@@ -239,8 +249,9 @@ class InMemoryTransport(Transport):
                 subscription.offer((key, received))
 
 
-#: Never dropped by a full outbox: what changes something, or reports it.
-_CONTROL = (Command, ErrorEvent, PipelineClosed, ModuleStarted)
+#: Never dropped by a full outbox: what changes something, or reports it (a hosted run's opening,
+#: lease and close among them, ``pswamp_core.run_workers``).
+_CONTROL = (Command, ErrorEvent, PipelineClosed, ModuleStarted, RunOpen, RunClose, RunGone)
 
 #: How long a control message may wait to be published. Past it, it is given
 #: up and reported: a command applied long after its 200 is worse than one

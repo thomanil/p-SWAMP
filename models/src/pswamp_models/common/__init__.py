@@ -9,11 +9,12 @@
 - ``ErrorEvent``: something in a pipeline failed.
 - ``AlarmEvent`` and ``AppStatus``: a module's alarms, and the status behind them.
 - ``PipelineClosed``: a run stopped.
+- ``RunOpen``, ``RunClose``, ``RunGone``, ``RunHostAlive``: a client's run hosted by a run worker.
 """
 
 from .alarms import AlarmEvent, AppStatus
 from .command import Command
-from .control import ModuleStarted, PipelineClosed
+from .control import ModuleStarted, PipelineClosed, RunClose, RunGone, RunHostAlive, RunOpen
 from .data_model import DataModel, sent_at, stamp_sent_at, topic_from_name
 from .errors import ErrorEvent
 from .recordable import recordable_models
@@ -29,6 +30,10 @@ __all__ = [
     "ModuleStarted",
     "PipelineClosed",
     "ResultEnvelope",
+    "RunClose",
+    "RunGone",
+    "RunHostAlive",
+    "RunOpen",
     "recordable_models",
     "sent_at",
     "stamp_sent_at",

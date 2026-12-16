@@ -850,6 +850,8 @@ class PipelineRegistry(Generic[R]):
     - **Never more than ``max_runs``, even mid-build.** At the cap a new key
       evicts the least recently used run nobody is watching; if all are
       watched, ``CapacityError``.
+    - **A run that ``failed`` is not rejoined**: the next ``acquire`` of its
+      key stops it and builds a new one (a run worker that hosted it is gone).
     """
 
     def __init__(self, factory: Callable[[str], R], *, max_runs: int = 8, idle_seconds: float = 300.0) -> None:
@@ -903,6 +905,18 @@ class PipelineRegistry(Generic[R]):
         try:
             async with self._locks.setdefault(key, asyncio.Lock()):
                 entry = self._entries.get(key)
+                watched = 0
+                if entry is not None and getattr(entry.run, "failed", False):
+                    # It cannot play on (its run worker is gone): a new one, for this viewer and
+                    # any reload. Sockets still on the old one release this key's entry as before.
+                    del self._entries[key]
+                    if entry.evict_task is not None:
+                        entry.evict_task.cancel()
+                    watched = entry.sockets
+                    with contextlib.suppress(Exception):
+                        await entry.run.stop("failed")
+                    logger.info("run for %s failed; building a new one", key)
+                    entry = None
                 if entry is not None:
                     if entry.evict_task is not None:
                         entry.evict_task.cancel()
@@ -921,7 +935,7 @@ class PipelineRegistry(Generic[R]):
                             await run.stop()
                         raise
                     entry = self._entries[key] = _Entry(run)
-                    entry.sockets = 1
+                    entry.sockets = watched + 1
                 finally:
                     self._pending -= 1
                 logger.info("run started for %s (%d/%d)", key, self.live, self.max_runs)
