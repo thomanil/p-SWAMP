@@ -723,7 +723,10 @@ The rules to keep:
   from the `SCADA` source in `urn:pswamp:measurements` (`Writer.write_scan` →
   `Store.put_measurements`): replaced whole, one update, counted by `<urn:pswamp:measurements>
   <urn:pswamp:scan>` in `urn:pswamp:meta`, and **never moving the version stamp**, so no reader
-  re-reads SSH and SV for a measurement. A reset empties it. Don't stamp it.
+  re-reads SSH and SV for a measurement. A reset empties it. Don't stamp it. `write_scan`
+  writes the update's N-Triples text itself, what does not change between scans written out
+  once: don't go back to building an rdflib `Graph` per scan, which held the interpreter for
+  ~60 ms every 2 s under load and stalled every page whose run a run worker reads.
 - **A change is signalled by a version stamp, never by a timer.** The writer's backend
   (`Store.writer_backend()`) appends a bump of `<urn:pswamp:cim> <urn:pswamp:version>` (graph
   `urn:pswamp:meta`) to the same SPARQL update as every edit, so no reader sees the one

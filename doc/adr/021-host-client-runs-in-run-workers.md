@@ -85,13 +85,20 @@ compose stack, 60 s of steady load on the remote history:
 |---|--:|---|
 | the server | 11 | 12: modules keep up (76.6 % of messages with fresh stats) |
 | two run workers | 16, and 20 once in two | 20–24: stalls (1.0–1.15 % of frame gaps) |
+| two run workers, the scan written as text | 24 (twice) | 28: stalls (1.14 %); the run workers at 183 % together |
+| three run workers, the scan written as text | 36 (twice) | 40: 46.2 frames/s, stalls (1.49 %); each run worker at 91 %, the server at 108 % |
 
-With two run workers, at 24 clients, every other check has room: 49.0 frames/s, 97 % fresh
-stats, `/healthz` p99 30–38 ms; the server is at 95 % of a core (the simulation's engine, in its
-container, about 12 of it), the run workers at 160 % together, Kafka at 50 %. The stalls come
+With two run workers, at 24 clients, every other check had room: 49.0 frames/s, 97 % fresh
+stats, `/healthz` p99 30–38 ms; the server was at 95 % of a core (the simulation's engine, in its
+container, about 12 of it), the run workers at 160 % together, Kafka at 50 %. The stalls came
 every 2.0 s, in every client at once: the SCADA scan, written by the server every 2 s, held the
 interpreter for about 60 ms, and frames that come from a run worker wait for the event loop it
-holds up.
+holds up. Written as text (`Writer.write_scan`) it takes a tenth of that, and the stalls went
+with it; in the server alone it changes nothing (12 clients still fail as before).
+
+So a run worker reads about 13 runs, and the server relays about 36, before the next limit: run
+workers scale by replicas; the server is again at about a core, now spent on the push (deflate,
+serialising) and on decoding frames off Kafka.
 
 ## Alternatives considered
 
