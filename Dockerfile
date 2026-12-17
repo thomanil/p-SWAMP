@@ -10,6 +10,10 @@
 # Node and node_modules never ship. Pinned to a digest for reproducible builds
 # (the tag is kept as documentation); this is the multi-arch index digest, so
 # arm64/amd64 both resolve. Resolved 2026-09-01 from tag 24-bookworm-slim.
+#
+# TARGETARCH (set by BuildKit) picks the server stage's base below; an ARG a
+# FROM line reads must be declared before the first FROM.
+ARG TARGETARCH
 FROM docker.io/library/node:24-bookworm-slim@sha256:ba849c60be29959425b8734d57b8b4b7d56f98edd9504c9af091d5281095a71e AS web-build
 WORKDIR /web
 # Copy only the manifests first so `npm ci` is cached and re-runs only when the
@@ -68,7 +72,21 @@ FROM scratch AS extra-modules
 #   curl -sI -H "Authorization: Bearer <token>" \
 #     -H "Accept: application/vnd.oci.image.index.v1+json" \
 #     https://ghcr.io/v2/astral-sh/uv/manifests/python3.15-trixie-slim
-FROM ghcr.io/astral-sh/uv:python3.15-trixie-slim@sha256:4293845b089f4edea0dec16e1293ca170c53525b22c159b5d01f851109dbf8c8
+FROM ghcr.io/astral-sh/uv:python3.15-trixie-slim@sha256:4293845b089f4edea0dec16e1293ca170c53525b22c159b5d01f851109dbf8c8 AS server-base
+FROM server-base AS server-base-amd64
+
+# arm64 pins OpenBLAS to its generic ARMv8 kernels. On a CPU that advertises SME
+# but not SVE (an Apple silicon VM), the OpenBLAS that scipy 1.18.1 bundles
+# (0.3.31.dev) picks its ARMv9 SME core and dies with SIGILL on
+# `import scipy.linalg`, so the `import server` step below fails with exit 132.
+# Upstream fixed the detection (OpenBLAS df46d62); numpy's wheel has the fix,
+# scipy's not yet. Drop this stage once uv.lock has scipy >= 2.0.0, whose nightly
+# wheel bundles a fixed OpenBLAS (0.3.34.237.2) and imports fine without it.
+# The kernels it gives up matter little here: every matrix is small.
+FROM server-base AS server-base-arm64
+ENV OPENBLAS_CORETYPE=ARMV8
+
+FROM server-base-${TARGETARCH}
 
 # The image mirrors the *whole repo* at its real depth, not just the server dir
 # flattened to /app.
