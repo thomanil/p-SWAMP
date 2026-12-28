@@ -35,6 +35,8 @@ from datetime import timedelta
 
 import pytest
 
+from pswamp_models.pmu import PmuFrame
+
 from .sources import SourceModule, SourceSet
 from .util.time import utcnow
 
@@ -86,6 +88,14 @@ class _sources:
         await self.sources.close()
 
 
+def _one_frequency_per_station(records: list) -> None:
+    """A reader takes each ``f`` column for a station (and ``df`` likewise), so a station has one."""
+    for header in {r.header.header_id: r.header for r in records if isinstance(r, PmuFrame)}.values():
+        for measurement in ("f", "df"):
+            stations = [header.station[i] for i in header.columns(measurement=measurement)]
+            assert len(stations) == len(set(stations)), f"a station has several {measurement!r} columns"
+
+
 class SourceConformance:
     """Inherit, supply ``source_under_test`` (and ``conformance_records`` for a
     history), and pytest runs the cases."""
@@ -122,6 +132,11 @@ class SourceConformance:
         async with _sources(source_under_test) as sources:
             got = await _collect(await sources.consume())
         assert got and all(isinstance(r, tuple(source_under_test.outputs)) for r in got)
+
+    async def test_history_has_one_frequency_per_station(self, source_under_test, conformance_records):
+        _only_source(source_under_test, "history")
+        async with _sources(source_under_test) as sources:
+            _one_frequency_per_station(await _collect(await sources.consume()))
 
     async def test_history_ranges_are_half_open(self, source_under_test, conformance_records):
         _only_source(source_under_test, "history")
@@ -182,6 +197,7 @@ class SourceConformance:
             stream = await sources.consume(start, start + _LIVE_WINDOW)
             got = await asyncio.wait_for(_drain(stream), _LIVE_TIMEOUT)
         _ordered_utc(got)
+        _one_frequency_per_station(got)
         assert all(start <= r.timestamp < start + _LIVE_WINDOW for r in got)
         assert all(isinstance(r, tuple(source_under_test.outputs)) for r in got)
 

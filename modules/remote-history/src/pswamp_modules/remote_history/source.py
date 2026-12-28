@@ -118,8 +118,10 @@ Layout = tuple[list[str], list[str], list[str], list[str]]
 #: one of the timestamp before (so a worker sends the labels once, not with every frame).
 Columns = tuple[datetime, list[float | None], Layout | None]
 
-#: Columns each phasor row contributes: f, df, then the magnitude and the angle of its phasor.
-_PER_ROW = 4
+#: Columns each station contributes, once however many phasor rows it has: f and df.
+_PER_STATION = 2
+#: Columns each phasor row contributes: the magnitude and the angle of its phasor.
+_PER_ROW = 2
 
 #: What a row's magnitude and angle are, and the magnitude's unit, by the row's ``voltage``.
 _MEASUREMENTS = {
@@ -137,6 +139,9 @@ class _Layouts:
 
     def __init__(self) -> None:
         self._identity: tuple | None = None
+        #: The first row of each station in the last record: where its f and df are read. The service
+        #: repeats them on every row of the station, and a reader counts a station per ``f`` column.
+        self.first_rows: list[int] = []
 
     def rows_for(self, record: _PhasorsDataLike) -> Layout | None:
         identity = (record.station, record.phasor, record.voltage)
@@ -144,29 +149,22 @@ class _Layouts:
             return None
 
         self._identity = identity
-        count = record.len
-        # One slice per column kind (they run in C) over names built once per row, instead of a Python
-        # step for each of the four labels of each row.
-        magnitudes, angles, units = zip(*(_MEASUREMENTS[voltage] for voltage in record.voltage)) if count else ((), (), ())
+        first_row: dict[str, int] = {}
+        for row, name in enumerate(record.station):
+            first_row.setdefault(name, row)
+        self.first_rows = list(first_row.values())
 
-        stations = [""] * (_PER_ROW * count)
-        for column in range(_PER_ROW):
-            stations[column::_PER_ROW] = record.station
-        channels = [""] * (_PER_ROW * count)
-        channels[0::_PER_ROW] = ["f" ] * count
-        channels[1::_PER_ROW] = ["df"] * count
-        channels[2::_PER_ROW] = record.phasor
-        channels[3::_PER_ROW] = record.phasor
-        measurements = [""] * (_PER_ROW * count)
-        measurements[0::_PER_ROW] = ["f" ] * count
-        measurements[1::_PER_ROW] = ["df"] * count
-        measurements[2::_PER_ROW] = magnitudes
-        measurements[3::_PER_ROW] = angles
-        unit_labels = [""] * (_PER_ROW * count)
-        unit_labels[0::_PER_ROW] = ["Hz"  ] * count
-        unit_labels[1::_PER_ROW] = ["Hz/s"] * count
-        unit_labels[2::_PER_ROW] = units
-        unit_labels[3::_PER_ROW] = ["deg" ] * count
+        # Every station's f and df, then every row's magnitude and angle.
+        stations = [name for name in first_row for _ in range(_PER_STATION)]
+        channels = ["f", "df"] * len(first_row)
+        measurements = ["f", "df"] * len(first_row)
+        unit_labels = ["Hz", "Hz/s"] * len(first_row)
+        for name, phasor, voltage in zip(record.station, record.phasor, record.voltage):
+            magnitude, angle, unit = _MEASUREMENTS[voltage]
+            stations += (name, name)
+            channels += (phasor, phasor)
+            measurements += (magnitude, angle)
+            unit_labels += (unit, "deg")
         return stations, channels, measurements, unit_labels
 
 
@@ -483,14 +481,17 @@ class RemoteHistory(Playable, SourceModule):
                 "but its fields have different lengths"
             )
 
-        # Each row is f, df, then its magnitude and angle: the arrays are interleaved
-        # by slices, which run in C, where a loop over the rows is a Python step for each value.
-        values: list[float | None] = [0.0] * (_PER_ROW * count)
-        values[0::_PER_ROW] = record.freq
-        values[1::_PER_ROW] = record.rocof
-        values[2::_PER_ROW] = [mag / 1_000.0 if voltage else mag for voltage, mag in zip(record.voltage, record.mag)]  # V to kV
-        values[3::_PER_ROW] = record.ang
-        return ensure_utc(record.ts), values, layouts.rows_for(record)
+        layout = layouts.rows_for(record)  # first: it finds each station's first row
+        first_rows = layouts.first_rows
+        # As the labels: each station's f and df, then each row's magnitude and angle. The arrays are
+        # interleaved by slices, which run in C, where a loop over the rows is a Python step for each value.
+        of_stations: list[float | None] = [0.0] * (_PER_STATION * len(first_rows))
+        of_stations[0::_PER_STATION] = [record.freq[row] for row in first_rows]
+        of_stations[1::_PER_STATION] = [record.rocof[row] for row in first_rows]
+        of_rows: list[float | None] = [0.0] * (_PER_ROW * count)
+        of_rows[0::_PER_ROW] = [mag / 1_000.0 if voltage else mag for voltage, mag in zip(record.voltage, record.mag)]  # V to kV
+        of_rows[1::_PER_ROW] = record.ang
+        return ensure_utc(record.ts), of_stations + of_rows, layout
 
 
     def _to_frame(self, timestamp: datetime, values: list[float | None], header: PmuHeader) -> PmuFrame:

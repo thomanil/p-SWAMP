@@ -38,20 +38,22 @@ kept for the source's life, so every frame of every read (a seek included) has t
 The measure is a small query from the start of the history, closed after its first five
 timestamps; the rate is the closest spacing of them (so an outage among them does not slow it),
 to three significant figures. A history with fewer than two timestamps has none, and gets the
-contract's 50 Hz; the next read measures again. Each phasor row of a record (one voltage or one
-current of one phase at one station) contributes four columns, labelled with the row's `station`
-ID (`"NO 12345"`, as the service wrote it):
+contract's 50 Hz; the next read measures again. Each station contributes two columns, its `f` and `df`,
+and each phasor row of a record (one voltage or one current of one phase at one station) two more,
+its magnitude and angle, all labelled with the `station` ID (`"NO 12345"`, as the service wrote
+it). A frame holds every station's `f` and `df` first, then the rows':
 
 | Measurement | Channel | Unit | From |
 |---|---|---|---|
-| `f` | `f` | Hz | the row's `freq` |
-| `df` | `df` | Hz/s | the row's `rocof` |
+| `f` | `f` | Hz | `freq` of the station's first row |
+| `df` | `df` | Hz/s | `rocof` of the station's first row |
 | `V_Magnitude` (`voltage` true) or `I_Magnitude` (false) | the row's `phasor` (`420_Ba1_U_L1`) | kV for a voltage, A for a current | `mag`, which the service sends in volts (phase to neutral) or amps |
 | `V_Angle` or `I_Angle`, as the magnitude | as the magnitude | deg | `ang` |
 
 Nothing is summarised: every phasor reaches the frame, so a station with a voltage and a current
-on each of three phases has six groups of four columns, and a frame of a hundred stations has 2400.
-A station's `f` and `df` repeat in each of its rows.
+on each of three phases has 14 columns, and a frame of a hundred stations has 1400.
+The service repeats a station's frequency on each of its rows; the frame has it once, since the
+modules and the monitor read one `f` column as one station.
 
 The service is trusted: a message is decoded by `msgspec` straight into the fields the source
 uses, with no pydantic model per record (the largest cost of reading). `msgspec` checks the
