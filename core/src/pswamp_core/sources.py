@@ -62,7 +62,8 @@ per call, as ``RemoteHistory`` does.
 ``read`` yields only declared ``outputs`` (``outputs[0]`` is the primary
 stream), each with a UTC ``timestamp`` and in timestamp order, in the
 half-open range ``[start, end)``; closing the iterator early releases what it
-holds. A history's ``coverage`` spans its records.
+holds. A history's ``coverage`` spans its records. A ``PmuFrame`` has at most one
+``f`` and one ``df`` column per station: readers take each ``f`` column for a station.
 
 **Settings** are the core's ``Configurable`` settings: the class lists
 ``env_settings``; a deployment sets ``{SOURCE}_{SETTING}`` (``SOURCE`` is the

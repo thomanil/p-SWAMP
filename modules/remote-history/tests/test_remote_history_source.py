@@ -545,16 +545,42 @@ async def test_a_timestamp_record_becomes_one_frame():
     frames = [f async for f in over(create_app(Served("served")), page=1).aread()]
     assert [f.timestamp for f in frames] == [f.timestamp for f in FRAMES]
     assert all(f.header.stations == ["AJAURE_300", "ARENDAL_300"] for f in frames)
-    assert all(f.header.data_rate == 50.0 and f.header.n_columns == 48 for f in frames)  # 2 stations x 6 phasors x 4
+    assert all(f.header.data_rate == 50.0 and f.header.n_columns == 28 for f in frames)  # 2 stations x (f, df + 6 phasors x 2)
     first = _response("q", T0, 1, [("AJAURE_300", 0), ("ARENDAL_300", 1)]).msg
+    # Each station's f and df, once; then each phasor row's magnitude and angle.
     assert frames[0].values[:8] == pytest.approx(
-        [first.freq[0], first.rocof[0], first.mag[0] / 1000, first.ang[0], first.freq[1], first.rocof[1], first.mag[1], first.ang[1]]
+        [first.freq[0], first.rocof[0], first.freq[6], first.rocof[6], first.mag[0] / 1000, first.ang[0], first.mag[1], first.ang[1]]
     )
-    assert frames[0].header.measurement[:8] == ["f", "df", "V_Magnitude", "V_Angle", "f", "df", "I_Magnitude", "I_Angle"]
-    assert frames[0].header.units[:8] == ["Hz", "Hz/s", "kV", "deg", "Hz", "Hz/s", "A", "deg"]
-    assert frames[0].header.channel[2:4] == ["300_AJAURE_U_L1", "300_AJAURE_U_L1"]
+    assert frames[0].header.measurement[:8] == ["f", "df", "f", "df", "V_Magnitude", "V_Angle", "I_Magnitude", "I_Angle"]
+    assert frames[0].header.units[:8] == ["Hz", "Hz/s", "Hz", "Hz/s", "kV", "deg", "A", "deg"]
+    assert frames[0].header.channel[4:6] == ["300_AJAURE_U_L1", "300_AJAURE_U_L1"]
     assert frames[0].header.channel[6:8] == ["300_AJAURE_I_L1", "300_AJAURE_I_L1"]
-    assert frames[0].header.station[:24] == ["AJAURE_300"] * 24 and frames[0].header.station[24:] == ["ARENDAL_300"] * 24
+    assert frames[0].header.station == (
+        ["AJAURE_300"] * 2 + ["ARENDAL_300"] * 2 + ["AJAURE_300"] * 12 + ["ARENDAL_300"] * 12
+    )
+
+
+def test_a_station_has_one_frequency_however_many_rows_it_has_and_wherever_they_are():
+    from pswamp_models.remote_data import PhasorsData
+
+    record = PhasorsData(
+        ts=T0,
+        len=5,
+        station=["A", "B", "A", "A", "B"],
+        phasor=["a1", "b1", "a2", "a3", "b2"],
+        voltage=[True, True, False, True, False],
+        freq=[50.1, 49.9, 50.1, 50.1, 49.9],
+        rocof=[0.1, -0.1, 0.1, 0.1, -0.1],
+        mag=[1_000.0, 2_000.0, 3.0, 4_000.0, 5.0],
+        ang=[1.0, 2.0, 3.0, 4.0, 5.0],
+    )
+    frame = RemoteHistory(url="u")._frame(record, 50.0)
+    header = frame.header
+    of = lambda what: [(header.station[i], frame.values[i]) for i in header.columns(measurement=what)]  # noqa: E731
+    assert of("f") == [("A", 50.1), ("B", 49.9)]
+    assert of("df") == [("A", 0.1), ("B", -0.1)]
+    assert of("V_Magnitude") == [("A", 1.0), ("B", 2.0), ("A", 4.0)]
+    assert of("I_Magnitude") == [("A", 3.0), ("B", 5.0)]
 
 
 def test_timestamp_phasors_become_pmu_magnitude_and_angle_columns():
@@ -574,24 +600,24 @@ def test_timestamp_phasors_become_pmu_magnitude_and_angle_columns():
 
     frame = RemoteHistory(url="u")._frame(record, 50.0)
 
-    assert frame.header.station == ["NO 12345"] * 8
+    assert frame.header.station == ["NO 12345"] * 6
     other = record.model_copy(update={"station": ["NO 00042"] * 2})
-    assert RemoteHistory(url="u")._frame(other, 50.0).header.station == ["NO 00042"] * 8  # the id as the service wrote it
+    assert RemoteHistory(url="u")._frame(other, 50.0).header.station == ["NO 00042"] * 6  # the id as the service wrote it
     assert frame.header.channel == [
         "f", "df", "420_Ba1_U_L1", "420_Ba1_U_L1",
-        "f", "df", "420_Ba1_I_L1", "420_Ba1_I_L1",
+        "420_Ba1_I_L1", "420_Ba1_I_L1",
     ]
     assert frame.header.measurement == [
         "f", "df", "V_Magnitude", "V_Angle",
-        "f", "df", "I_Magnitude", "I_Angle",
+        "I_Magnitude", "I_Angle",
     ]
     assert frame.header.units == [
         "Hz", "Hz/s", "kV", "deg",
-        "Hz", "Hz/s", "A", "deg",
+        "A", "deg",
     ]
     assert frame.values == [
         50.0, 0.01, 240.0, -80.0,
-        50.0, 0.01, 12.0, -70.0,
+        12.0, -70.0,
     ]
 
 
@@ -607,15 +633,15 @@ def test_the_layout_comes_with_the_first_record_and_again_only_when_the_rows_cha
     joined = PhasorsResponse.test_record("q", T0 + timedelta(milliseconds=40), 3, ["NO 12345", "NO 54321"]).msg
 
     _, values, layout = source._columns(first, layouts)
-    assert layout is not None and len(values) == len(layout[0]) == 24
+    assert layout is not None and len(values) == len(layout[0]) == 14
     assert source._columns(later, layouts)[2] is None  # the same rows, new values: no layout
     _, values, layout = source._columns(joined, layouts)
-    assert layout is not None and len(values) == len(layout[0]) == 48  # a station joined
+    assert layout is not None and len(values) == len(layout[0]) == 28  # a station joined
     assert source._columns(joined, layouts)[2] is None
 
     renamed = joined.model_copy(update={"phasor": ["x"] + joined.phasor[1:]})
     _, _, layout = source._columns(renamed, layouts)
-    assert layout is not None and layout[1][2] == "x"  # the same rows under another label
+    assert layout is not None and layout[1][4] == "x"  # the same rows under another label
 
 
 async def test_one_header_serves_every_frame_of_a_layout():
@@ -649,7 +675,8 @@ async def test_station_filter_limits_the_stations_of_each_frame():
     frames = [f async for f in source.aread(stations=["ARENDAL_300", "not a station"])]
     assert len(frames) == len(FRAMES)
     assert all(f.header.stations == ["ARENDAL_300"] for f in frames)
-    assert [f.values for f in frames] == [f.values[24:] for f in everything]  # the filter changes no value
+    columns = everything[0].header.columns(station="ARENDAL_300")
+    assert [f.values for f in frames] == [[f.values[i] for i in columns] for f in everything]  # the filter changes no value
 
 
 async def test_empty_station_filter_is_rejected():

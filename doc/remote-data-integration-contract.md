@@ -219,11 +219,11 @@ phase of one station:
   in one fails the stream.
 - The remote schema is `PhasorsResponse` in `pswamp_models.remote_data`;
   it is not the downstream `PmuFrame` schema. The backend builds one frame per
-  record and one group of four columns per phasor row, labelled with the row's
-  station ID: `f` and `df` (Hz, Hz/s), then `V_Magnitude` (kV, converted from volts)
-  and `V_Angle` (degrees) for a voltage, `I_Magnitude` (A) and `I_Angle` (degrees)
-  for a current. The columns of a row have the channel names `f`, `df`, and, for
-  the magnitude and the angle, the row's `phasor` (`420_Ba1_U_L1`).
+  record, its columns labelled with the station ID: first `f` and `df` (Hz, Hz/s) once
+  per station, from the station's first row, then two columns per phasor row,
+  `V_Magnitude` (kV, converted from volts) and `V_Angle` (degrees) for a voltage,
+  `I_Magnitude` (A) and `I_Angle` (degrees) for a current. The channel names are `f`,
+  `df`, and, for the magnitude and the angle, the row's `phasor` (`420_Ba1_U_L1`).
   Its stable stream ID is the configured source instance name.
 
 ## The client
